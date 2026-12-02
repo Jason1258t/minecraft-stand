@@ -1,0 +1,16 @@
+{
+  "name": "@tfc/minecraft-stand",
+  "version": "0.6.1",
+  "private": true,
+  "type": "module",
+  "description": "Изолированное исполнение декларативных заданий Minecraft-стенда",
+  "exports": {
+    "./*": "./*.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "minecraft-stand": "./cli.mjs"
+  }
+}

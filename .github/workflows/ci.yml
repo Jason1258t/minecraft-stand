@@ -1,0 +1,30 @@
+name: Проверка выпуска
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  archive:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Паспорт установленного кода
+        run: node cli.mjs identity
+      - name: Воспроизводимый архив
+        run: |
+          node cli.mjs archive --out "$RUNNER_TEMP/stand-a"
+          node cli.mjs archive --out "$RUNNER_TEMP/stand-b"
+          cmp "$RUNNER_TEMP/stand-a/"*.tar.gz "$RUNNER_TEMP/stand-b/"*.tar.gz
+      - name: Установка архива вне репозитория
+        run: |
+          mkdir "$RUNNER_TEMP/stand-installed"
+          tar -xzf "$RUNNER_TEMP/stand-a/"*.tar.gz -C "$RUNNER_TEMP/stand-installed"
+          node cli.mjs identity > "$RUNNER_TEMP/source.json"
+          node "$RUNNER_TEMP/stand-installed/"*/cli.mjs identity > "$RUNNER_TEMP/installed.json"
+          cmp "$RUNNER_TEMP/source.json" "$RUNNER_TEMP/installed.json"

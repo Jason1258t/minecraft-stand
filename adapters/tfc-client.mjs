@@ -1,0 +1,94 @@
+/** Явный профиль TFC-клиента: проверенные обходы и подтверждение видимого меню, только в копии стенда. */
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createHash } from 'node:crypto';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+
+const exec = promisify(execFile);
+const sources = fileURLToPath(new URL('./tfc/', import.meta.url));
+const exportsArgs = [
+  '--add-exports=java.base/jdk.internal.org.objectweb.asm=ALL-UNNAMED',
+  '--add-exports=java.base/jdk.internal.org.objectweb.asm.tree=ALL-UNNAMED',
+];
+const APPLIED = 'TFC REGISTRATE GUARD APPLIED synchronizedTable assignments=1';
+const OPTICORE = 'Opticores-1.0.9 - Neoforge-1.21.1.jar';
+const SODIUM = 'sodium-neoforge-0.8.13-beta.1+mc1.21.1.jar';
+
+export const tfcClient = {
+  validate(step, options) {
+    if (step.kind !== 'client') throw new Error('tfc-client: только клиентский шаг');
+    if (options.menu !== undefined && typeof options.menu !== 'boolean')
+      throw new Error('tfc-client.menu: логическое значение');
+  },
+  async prepare({ game, java, output, state, signal }, options) {
+    // Euphoria Patcher открывает DirectoryStream без создания каталога: пустые папки не входят в CAS-дерево.
+    await fs.mkdir(path.join(game, 'shaderpacks'), { recursive: true });
+    const jars = await fs.readdir(path.join(game, 'mods'));
+    const removed = jars.includes(OPTICORE) && jars.includes(SODIUM) ? [OPTICORE] : [];
+    for (const jar of removed) await fs.unlink(path.join(game, 'mods', jar));
+    const dir = path.join(output, 'registrate-guard');
+    const classes = path.join(dir, 'classes');
+    await fs.mkdir(classes, { recursive: true });
+    const names = ['RegistrateGuard.java', 'MenuProbe.java'];
+    for (const name of names) await fs.copyFile(path.join(sources, name), path.join(dir, name));
+    const invoke = async (tool, args) => exec(path.join(java, 'bin', tool), args, { signal, timeout: 60_000 });
+    await invoke('javac', [
+      ...exportsArgs,
+      '-source',
+      '21',
+      '-target',
+      '21',
+      '-d',
+      classes,
+      ...names.map((n) => path.join(dir, n)),
+    ]);
+    const manifest = path.join(dir, 'MANIFEST.MF');
+    await fs.writeFile(manifest, 'Manifest-Version: 1.0\nPremain-Class: tfc.stand.RegistrateGuard\n\n');
+    const jar = path.join(dir, 'registrate-guard.jar');
+    const probe = path.join(dir, 'menu-probe.jar');
+    await invoke('jar', ['--create', '--file', jar, '--manifest', manifest, '-C', classes, '.']);
+    await invoke('jar', ['--create', '--file', probe, '-C', classes, 'tfc/stand/probe']);
+    const hashes = {};
+    for (const name of [...names, 'registrate-guard.jar', 'menu-probe.jar'])
+      hashes[name] = createHash('sha256')
+        .update(await fs.readFile(path.join(dir, name)))
+        .digest('hex');
+    await fs.writeFile(
+      path.join(dir, 'guard.json'),
+      JSON.stringify({ hashes, removed, menu: options.menu ?? true }, null, 2) + '\n',
+    );
+    state.tfcClient = { jar, probe };
+  },
+  launchArgs({ state }) {
+    return [...exportsArgs, `-javaagent:${state.tfcClient.jar}=${state.tfcClient.probe}`];
+  },
+  async afterRun({ output }, options) {
+    const stdout = await fs.readFile(path.join(output, 'stdout.log'), 'utf8');
+    const stderr = await fs.readFile(path.join(output, 'stderr.log'), 'utf8');
+    const text = stdout + '\n' + stderr;
+    const frames = [...stdout.matchAll(/TFC MENU (FRAME|BLOCKED) (\d+)/g)].slice(-2);
+    return [
+      { name: 'Защита Registrate применена', status: text.includes(APPLIED) ? 'passed' : 'failed' },
+      {
+        name: 'Ошибки защиты и наблюдателя меню отсутствуют',
+        status: /TFC (?:REGISTRATE GUARD|MENU PROBE) FAIL/.test(text) ? 'failed' : 'passed',
+      },
+      ...(options.menu === false
+        ? []
+        : [
+            {
+              name: 'Два кадра видимого меню',
+              status:
+                text.includes('TFC MENU PROBE APPLIED render-return') &&
+                frames.length === 2 &&
+                frames.every((frame) => frame[1] === 'FRAME') &&
+                Number(frames[1][2]) - Number(frames[0][2]) >= 1000
+                  ? 'passed'
+                  : 'failed',
+            },
+          ]),
+    ];
+  },
+};
