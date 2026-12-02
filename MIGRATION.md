@@ -42,7 +42,7 @@ git и не требует npm. Ниже — что переносится, чт
 ```sh
 node cli.mjs archive --out dist                      # дважды: SHA256 должен совпасть
 mkdir -p /tmp/iso && tar -xzf dist/*.tar.gz -C /tmp/iso
-node /tmp/iso/minecraft-stand-0.6.2/cli.mjs identity # тот же SHA256 кода, что и в репозитории
+node /tmp/iso/minecraft-stand-0.7.0/cli.mjs identity # тот же SHA256 кода, что и в репозитории
 ```
 
 Затем то же задание на минимальной сборке: `freeze` → `run` напрямую и `freeze` → `submit` → `wait` через очередь.

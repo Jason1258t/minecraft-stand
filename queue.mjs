@@ -1,4 +1,5 @@
 /** Самостоятельная последовательная очередь. Только служба меняет состояние; Unix socket — единый control API. */
+import { constants as fsConstants } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import http from 'node:http';
@@ -16,6 +17,9 @@ import { workerRequest } from './queue-client.mjs';
 
 export const QUEUE_ID = /^stand-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const TERMINAL = new Set(['done', 'error', 'cancelled']);
+const LOG_BYTES = 2 * 1024 * 1024;
+const LOG_LINE_CHARS = 1000;
+const LOG_TAIL_MAX = 400;
 const CLI = fileURLToPath(new URL('./cli.mjs', import.meta.url));
 const now = () => new Date().toISOString();
 const readJSON = async (file) => JSON.parse(await fs.readFile(file, 'utf8'));
@@ -354,6 +358,84 @@ export async function serveQueue({ root, worker, socket = path.join(root, 'worke
       check();
     });
   };
+  const readLogFile = async (file, allowedRoot, tail) => {
+    let rootReal, fileReal;
+    try {
+      rootReal = await fs.realpath(allowedRoot);
+      fileReal = await fs.realpath(file);
+    } catch (error) {
+      if (error.code === 'ENOENT') return null;
+      throw error;
+    }
+    const relative = path.relative(rootReal, fileReal);
+    if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative))
+      throw new Error('Журнал вне задания');
+    let handle;
+    try {
+      handle = await fs.open(fileReal, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+      const stat = await handle.stat();
+      if (!stat.isFile()) throw new Error('Журнал не является файлом');
+      let confirmed;
+      try {
+        confirmed = await fs.realpath(file);
+      } catch (error) {
+        if (error.code === 'ENOENT') return null;
+        throw error;
+      }
+      const confirmedRelative = path.relative(rootReal, confirmed);
+      if (
+        !confirmedRelative ||
+        confirmedRelative === '..' ||
+        confirmedRelative.startsWith(`..${path.sep}`) ||
+        path.isAbsolute(confirmedRelative)
+      )
+        throw new Error('Журнал вне задания');
+      const confirmedStat = await fs.lstat(confirmed);
+      if (confirmedStat.dev !== stat.dev || confirmedStat.ino !== stat.ino)
+        throw new Error('Журнал изменился во время чтения');
+      const start = Math.max(0, stat.size - LOG_BYTES),
+        length = stat.size - start;
+      let text = '';
+      if (length) {
+        const buffer = Buffer.alloc(length);
+        const { bytesRead } = await handle.read(buffer, 0, buffer.length, start);
+        text = buffer.subarray(0, bytesRead).toString('utf8');
+      }
+      if (start) text = text.slice(text.indexOf('\n') + 1);
+      const trimmed = text.trimEnd(),
+        lines = trimmed ? trimmed.split('\n') : [];
+      return {
+        available: true,
+        truncated: start > 0,
+        lines: lines.slice(-tail).map((line) => line.slice(0, LOG_LINE_CHARS)),
+      };
+    } catch (error) {
+      if (error.code === 'ENOENT') return null;
+      if (error.code === 'ELOOP') throw new Error('Журнал не является файлом');
+      throw error;
+    } finally {
+      await handle?.close();
+    }
+  };
+  const liveLatest = async (job, step) => {
+    // До execute в материализованных входах может лежать старый latest.log; он ещё не журнал текущего процесса.
+    if (!job.runId || !(job.events ?? []).some((event) => event.stage === 'execute' && event.step === step))
+      return null;
+    const workRoot = path.join(dir(job.id), 'work');
+    let entries;
+    try {
+      entries = await fs.readdir(workRoot, { withFileTypes: true });
+    } catch (error) {
+      if (error.code === 'ENOENT') return null;
+      throw error;
+    }
+    const workspaces = entries.filter((entry) => entry.isDirectory() && entry.name.startsWith(`${job.runId}-`));
+    if (workspaces.length !== 1) return null;
+    return {
+      file: path.join(workRoot, workspaces[0].name, step, 'game', 'logs', 'latest.log'),
+      root: workRoot,
+    };
+  };
   const log = async (job, query) => {
     const stream = query.get('stream') ?? 'events',
       step = query.get('step'),
@@ -362,32 +444,23 @@ export async function serveQueue({ root, worker, socket = path.join(root, 'worke
       !['stdout', 'stderr', 'events', 'latest'].includes(stream) ||
       !Number.isSafeInteger(tail) ||
       tail < 1 ||
-      tail > 400
+      tail > LOG_TAIL_MAX
     )
       throw new Error('Некорректный источник или размер журнала');
     if (stream !== 'events' && !job.steps.some((s) => s.id === step)) throw new Error('Нужен step из задания');
+    if (stream === 'latest') {
+      const live = await liveLatest(job, step);
+      if (live) {
+        const answer = await readLogFile(live.file, live.root, tail);
+        if (answer) return answer;
+      }
+    }
     if (!job.output) return { available: false, lines: [] };
     const file =
       stream === 'events'
         ? path.join(job.output, 'events.jsonl')
         : path.join(job.output, step, stream === 'latest' ? 'logs/latest.log' : `${stream}.log`);
-    if (!(await existing(file))) return { available: false, lines: [] };
-    const real = await fs.realpath(file),
-      relative = path.relative(await fs.realpath(dir(job.id)), real);
-    if (relative.startsWith('..') || path.isAbsolute(relative)) throw new Error('Журнал вне задания');
-    const handle = await fs.open(real, 'r');
-    try {
-      const size = (await handle.stat()).size,
-        start = Math.max(0, size - 2 * 1024 * 1024);
-      const buffer = Buffer.alloc(size - start);
-      await handle.read(buffer, 0, buffer.length, start);
-      let text = buffer.toString('utf8');
-      if (start) text = text.slice(text.indexOf('\n') + 1);
-      const lines = text.trimEnd().split('\n');
-      return { available: true, truncated: start > 0, lines: lines.slice(-tail).map((line) => line.slice(0, 1000)) };
-    } finally {
-      await handle.close();
-    }
+    return (await readLogFile(file, dir(job.id), tail)) ?? { available: false, lines: [] };
   };
   const server = http.createServer((request, reply) => {
     void (async () => {
