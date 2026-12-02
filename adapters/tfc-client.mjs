@@ -19,8 +19,9 @@ const SODIUM = 'sodium-neoforge-0.8.13-beta.1+mc1.21.1.jar';
 export const tfcClient = {
   validate(step, options) {
     if (step.kind !== 'client') throw new Error('tfc-client: только клиентский шаг');
-    if (options.menu !== undefined && typeof options.menu !== 'boolean')
-      throw new Error('tfc-client.menu: логическое значение');
+    for (const key of ['menu', 'world'])
+      if (options[key] !== undefined && typeof options[key] !== 'boolean')
+        throw new Error(`tfc-client.${key}: логическое значение`);
   },
   async prepare({ game, java, output, state, signal }, options) {
     // Euphoria Patcher открывает DirectoryStream без создания каталога: пустые папки не входят в CAS-дерево.
@@ -57,7 +58,7 @@ export const tfcClient = {
         .digest('hex');
     await fs.writeFile(
       path.join(dir, 'guard.json'),
-      JSON.stringify({ hashes, removed, menu: options.menu ?? true }, null, 2) + '\n',
+      JSON.stringify({ hashes, removed, menu: options.menu ?? true, world: options.world ?? false }, null, 2) + '\n',
     );
     state.tfcClient = { jar, probe };
   },
@@ -69,12 +70,30 @@ export const tfcClient = {
     const stderr = await fs.readFile(path.join(output, 'stderr.log'), 'utf8');
     const text = stdout + '\n' + stderr;
     const frames = [...stdout.matchAll(/TFC MENU (FRAME|BLOCKED) (\d+)/g)].slice(-2);
+    const worldFrames = [...stdout.matchAll(/TFC WORLD (FRAME|BLOCKED) (\d+)/g)].slice(-2);
     return [
       { name: 'Защита Registrate применена', status: text.includes(APPLIED) ? 'passed' : 'failed' },
       {
         name: 'Ошибки защиты и наблюдателя меню отсутствуют',
         status: /TFC (?:REGISTRATE GUARD|MENU PROBE) FAIL/.test(text) ? 'failed' : 'passed',
       },
+      ...(options.world
+        ? [
+            {
+              name: 'Наблюдатель отрисовки мира применён',
+              status: text.includes('TFC WORLD PROBE APPLIED renderLevel-return') ? 'passed' : 'failed',
+            },
+            {
+              name: 'Мир отрисован без экрана загрузки и overlay',
+              status:
+                worldFrames.length === 2 &&
+                worldFrames.every((frame) => frame[1] === 'FRAME') &&
+                Number(worldFrames[1][2]) > Number(worldFrames[0][2])
+                  ? 'passed'
+                  : 'failed',
+            },
+          ]
+        : []),
       ...(options.menu === false
         ? []
         : [
