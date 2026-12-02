@@ -16,6 +16,8 @@ jobs:
           node-version: 24
       - name: Паспорт установленного кода
         run: node cli.mjs identity
+      - name: Автономные проверки
+        run: npm test
       - name: Воспроизводимый архив
         run: |
           node cli.mjs archive --out "$RUNNER_TEMP/stand-a"
