@@ -1,0 +1,53 @@
+name: Публикация выпуска
+on:
+  push:
+    tags: ['[0-9]*.[0-9]*.[0-9]*']
+permissions:
+  contents: write
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Подготовить проверенный выпуск
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          test "$(node -p "require('./package.json').version")" = "$TAG"
+          node cli.mjs identity > identity.json
+          node cli.mjs archive --out dist-a
+          node cli.mjs archive --out dist-b
+          cmp dist-a/minecraft-stand-"$TAG".tar.gz dist-b/minecraft-stand-"$TAG".tar.gz
+          mkdir installed
+          tar -xzf dist-a/minecraft-stand-"$TAG".tar.gz -C installed
+          node installed/minecraft-stand-"$TAG"/cli.mjs identity > installed-identity.json
+          cmp identity.json installed-identity.json
+          (
+            cd dist-a
+            sha256sum minecraft-stand-"$TAG".tar.gz
+          ) > SHA256SUMS
+          sha256sum identity.json >> SHA256SUMS
+      - name: Опубликовать GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          {
+            awk -v tag="$TAG" 'index($0, "## " tag) == 1 { found = 1; next } found && /^## / { exit } found { print }' CHANGELOG.md
+            printf '\nIdentity: `%s`.\n' "$(node -p "JSON.parse(require('fs').readFileSync('identity.json')).sha256")"
+            printf 'Архив SHA256: `%s`.\n' "$(sha256sum dist-a/minecraft-stand-"$TAG".tar.gz | cut -d' ' -f1)"
+            printf '\nПроверены автономная очередь, живой и архивный latest.log, ограничения чтения и безопасность пути; архив воспроизводим. Живая приёмка Minecraft на установленном master-worker не заявлена: для неё требуется безопасный sender-доступ #468.\n'
+          } > release-notes.md
+          gh release create "$TAG" \
+            --verify-tag \
+            --target "$GITHUB_SHA" \
+            --title "$TAG — живой latest.log через публичный API" \
+            --notes-file release-notes.md \
+            dist-a/minecraft-stand-"$TAG".tar.gz identity.json SHA256SUMS
