@@ -9,7 +9,7 @@ Firebase, ни git, ни сборки нет. Каталог пакета — и
 
 ```sh
 node cli.mjs archive --out ~/releases
-# {"сообщение":"Архив выпуска записан","файл":"…/minecraft-stand-0.6.1.tar.gz","sha256":"…","файлов":30}
+# {"сообщение":"Архив выпуска записан","файл":"…/minecraft-stand-0.6.2.tar.gz","sha256":"…","файлов":30}
 ```
 
 Один и тот же код даёт один и тот же SHA256 на любой машине: имена, права и время в заголовках архива фиксированы.
@@ -19,10 +19,10 @@ node cli.mjs archive --out ~/releases
 
 ```sh
 sudo mkdir -p /opt/minecraft-stand && sudo chown "$USER" /opt/minecraft-stand
-tar -xzf minecraft-stand-0.6.1.tar.gz -C /opt/minecraft-stand
-mv /opt/minecraft-stand/minecraft-stand-0.6.1 /opt/minecraft-stand/0.6.1
-chmod -R a-w /opt/minecraft-stand/0.6.1      # каталог выпуска не меняется во время прогона
-node /opt/minecraft-stand/0.6.1/cli.mjs identity
+tar -xzf minecraft-stand-0.6.2.tar.gz -C /opt/minecraft-stand
+mv /opt/minecraft-stand/minecraft-stand-0.6.2 /opt/minecraft-stand/0.6.2
+chmod -R a-w /opt/minecraft-stand/0.6.2      # каталог выпуска не меняется во время прогона
+node /opt/minecraft-stand/0.6.2/cli.mjs identity
 ```
 
 `identity` печатает версию и SHA256 установленного кода. Устанавливайте каждый выпуск в отдельный каталог: обновление
@@ -43,7 +43,7 @@ node /opt/minecraft-stand/0.6.1/cli.mjs identity
 профиль графики хоста (программный Mesa и так далее), а не параметр задания.
 
 ```sh
-node /opt/minecraft-stand/0.6.1/cli.mjs serve --root /var/lib/minecraft-stand --worker /etc/minecraft-stand-worker.json
+node /opt/minecraft-stand/0.6.2/cli.mjs serve --root /var/lib/minecraft-stand --worker /etc/minecraft-stand-worker.json
 ```
 
 Служба держит Unix socket (`--socket`, если путь в `root` длинный), права 0600, открытого порта нет. Один worker на

@@ -87,9 +87,18 @@ public final class RegistrateGuard {
             var minecraft = node.fields.stream().filter(field -> field.desc.equals("Lnet/minecraft/client/Minecraft;")).toList();
             if (minecraft.size() != 1) throw new IllegalStateException("не найдено поле Minecraft");
             int hooks = 0;
+            int worldHooks = 0;
             for (var method : node.methods) {
                 if (!method.desc.equals("(Lnet/minecraft/client/DeltaTracker;Z)V")) continue;
+                method.instructions.insert(new MethodInsnNode(Opcodes.INVOKESTATIC,
+                        "tfc/stand/probe/MenuProbe", "beginFrame", "()V", false));
                 for (var instruction : method.instructions.toArray()) {
+                    if (instruction instanceof MethodInsnNode call && call.owner.equals(node.name)
+                            && call.name.equals("renderLevel") && call.desc.equals("(Lnet/minecraft/client/DeltaTracker;)V")) {
+                        method.instructions.insert(instruction, new MethodInsnNode(Opcodes.INVOKESTATIC,
+                                "tfc/stand/probe/MenuProbe", "renderedWorld", "()V", false));
+                        worldHooks++;
+                    }
                     if (instruction.getOpcode() != Opcodes.RETURN) continue;
                     InsnList probe = new InsnList();
                     probe.add(new VarInsnNode(Opcodes.ALOAD, 0));
@@ -99,11 +108,13 @@ public final class RegistrateGuard {
                     hooks++;
                 }
             }
+            if (worldHooks != 1) throw new IllegalStateException("не найден единственный вызов renderLevel");
             if (hooks < 1) throw new IllegalStateException("не найден конец render(DeltaTracker, boolean)");
             // Не добавляем ветвлений и локальных переменных: сохраняем кадры после mixin.
             ClassWriter frames = new ClassWriter(ClassWriter.COMPUTE_MAXS);
             node.accept(frames);
             System.err.println("TFC MENU PROBE APPLIED render-return");
+            System.err.println("TFC WORLD PROBE APPLIED renderLevel-return");
             return frames.toByteArray();
         } catch (Throwable error) {
             fail("menu probe: " + error);

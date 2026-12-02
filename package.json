@@ -1,6 +1,6 @@
 {
   "name": "@tfc/minecraft-stand",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "private": true,
   "type": "module",
   "description": "Изолированное исполнение декларативных заданий Minecraft-стенда",
