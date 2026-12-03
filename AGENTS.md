@@ -14,6 +14,6 @@ must run outside a checkout and without node_modules. Read README.md, INSTALL.md
 - Format changed files with Prettier using .prettierrc. Use meaningful temporary fixtures outside the repository for
   lifecycle/transport/adapter changes. Real game acceptance needs an installed worker, pinned distributions and a
   queued declaration; fixtures alone do not establish Minecraft acceptance.
-- Current platform boundary: Linux worker, macOS sender. Native Windows and a network-isolated full NeoForge chain
-  are not accepted. Retain required loopback networking when designing isolation.
+- Current platform boundary: Linux worker, macOS sender, Linux sender through the sender bridge. Native Windows and a
+  network-isolated full NeoForge chain are not accepted. Retain required loopback networking when designing isolation.
 - Record release notes in CHANGELOG.md; publishing a public GitHub Release requires the owner's explicit instruction.

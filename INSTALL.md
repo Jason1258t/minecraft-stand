@@ -9,7 +9,7 @@ Firebase, ни git, ни сборки нет. Каталог пакета — и
 
 ```sh
 node cli.mjs archive --out ~/releases
-# {"сообщение":"Архив выпуска записан","файл":"…/minecraft-stand-0.9.0.tar.gz","sha256":"…","файлов":41}
+# {"сообщение":"Архив выпуска записан","файл":"…/minecraft-stand-0.10.0.tar.gz","sha256":"…","файлов":41}
 ```
 
 Один и тот же код даёт один и тот же SHA256 на любой машине: имена, права и время в заголовках архива фиксированы.
@@ -18,17 +18,17 @@ node cli.mjs archive --out ~/releases
 Распаковать архив можно самим инструментом — системный `tar` на части Linux-хостов не работает (`openat2` → ENOSYS):
 
 ```sh
-node cli.mjs unpack ~/releases/minecraft-stand-0.9.0.tar.gz --out /tmp/stand
+node cli.mjs unpack ~/releases/minecraft-stand-0.10.0.tar.gz --out /tmp/stand
 ```
 
 ## Worker
 
 ```sh
 sudo mkdir -p /opt/minecraft-stand && sudo chown "$USER" /opt/minecraft-stand
-node cli.mjs unpack minecraft-stand-0.9.0.tar.gz --out /opt/minecraft-stand
-mv /opt/minecraft-stand/minecraft-stand-0.9.0 /opt/minecraft-stand/0.9.0
-chmod -R a-w /opt/minecraft-stand/0.9.0      # каталог выпуска не меняется во время прогона
-node /opt/minecraft-stand/0.9.0/cli.mjs identity
+node cli.mjs unpack minecraft-stand-0.10.0.tar.gz --out /opt/minecraft-stand
+mv /opt/minecraft-stand/minecraft-stand-0.10.0 /opt/minecraft-stand/0.10.0
+chmod -R a-w /opt/minecraft-stand/0.10.0      # каталог выпуска не меняется во время прогона
+node /opt/minecraft-stand/0.10.0/cli.mjs identity
 ```
 
 `identity` печатает версию и SHA256 установленного кода. Устанавливайте каждый выпуск в отдельный каталог: обновление
@@ -41,8 +41,8 @@ node /opt/minecraft-stand/0.9.0/cli.mjs identity
 с `--check` только читает состояние и ничего не пишет.
 
 ```sh
-node /opt/minecraft-stand/0.9.0/cli.mjs install /etc/minecraft-stand/install.json
-node /opt/minecraft-stand/0.9.0/cli.mjs install /etc/minecraft-stand/install.json --check
+node /opt/minecraft-stand/0.10.0/cli.mjs install /etc/minecraft-stand/install.json
+node /opt/minecraft-stand/0.10.0/cli.mjs install /etc/minecraft-stand/install.json --check
 ```
 
 Манифест — обычный JSON; все пути абсолютные.
@@ -50,7 +50,7 @@ node /opt/minecraft-stand/0.9.0/cli.mjs install /etc/minecraft-stand/install.jso
 ```json
 {
   "schemaVersion": 1,
-  "release": { "archive": "/srv/releases/minecraft-stand-0.9.0.tar.gz", "sha256": "<SHA256 архива>" },
+  "release": { "archive": "/srv/releases/minecraft-stand-0.10.0.tar.gz", "sha256": "<SHA256 архива>" },
   "installRoot": "/home/user/.local/lib/minecraft-stand",
   "worker": {
     "path": "/home/user/.local/lib/minecraft-stand/worker.json",
@@ -128,13 +128,94 @@ node /opt/minecraft-stand/0.9.0/cli.mjs install /etc/minecraft-stand/install.jso
 профиль графики хоста (программный Mesa и так далее), а не параметр задания.
 
 ```sh
-node /opt/minecraft-stand/0.7.0/cli.mjs serve --root /var/lib/minecraft-stand --worker /etc/minecraft-stand-worker.json
+node /opt/minecraft-stand/0.10.0/cli.mjs serve --root /var/lib/minecraft-stand --worker /etc/minecraft-stand-worker.json
 ```
 
 Служба держит Unix socket (`--socket`, если путь в `root` длинный), права 0600, открытого порта нет. Один worker на
 очередь. После неконтролируемого завершения: `recover --root <dir>` и только затем снова `serve`.
 
+## Мост отправителя
+
+Мост нужен, когда отправитель работает от другого пользователя, чем worker: у него нет прав на socket worker (0600),
+на CAS и на результаты. Мост — служба владельца очереди: свой socket, путь по токену и только собственные задания
+отправителя. Очередь, runner и конфигурацию worker мост не меняет.
+
+### 1. Каталог и токены
+
+```sh
+mkdir -p ~/.local/lib/minecraft-stand-bridge
+mkdir -p /run/minecraft-stand && chmod 0755 /run/minecraft-stand   # каталог socket доступен отправителю
+TOKEN=$(node /opt/minecraft-stand/0.10.0/cli.mjs bridge token | node -e 'let s="";process.stdin.on("data",(d)=>(s+=d)).on("end",()=>console.log(JSON.parse(s).токен))')
+printf '{"ocworker":{"token":"%s"}}' "$TOKEN" > ~/.local/lib/minecraft-stand-bridge/peers.json
+chmod 0600 ~/.local/lib/minecraft-stand-bridge/peers.json
+```
+
+Файл отправителей: по одному отправителю на запись, `{"имя": {"token": "<токен>"}}`. Токен — печатные ASCII-символы
+без пробелов, длиннее 16 знаков. Каждому отправителю — свой токен: мост по нему знает, чьи задания кому принадлежат.
+
+### 2. Служба моста
+
+```ini
+# ~/.config/systemd/user/minecraft-stand-bridge.service
+[Unit]
+Description=Minecraft Stand: мост отправителя
+After=minecraft-stand.service
+
+[Service]
+ExecStart=/opt/minecraft-stand/0.10.0/cli.mjs bridge serve \
+  --root %h/.local/lib/minecraft-stand-bridge \
+  --socket /run/minecraft-stand/bridge.sock \
+  --worker-socket %h/tfc-stand/queue/worker.sock \
+  --peers %h/.local/lib/minecraft-stand-bridge/peers.json
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+```
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now minecraft-stand-bridge.service
+```
+
+Права socket моста по умолчанию 0660: отправителю нужен доступ к каталогу socket и к самому socket. Общая группа
+(например, `stand-senders`) добавляется владельцем установки; права master и чужих служб мост не меняет.
+
+### 3. Target отправителя
+
+Отправителю передаётся target без прав на каталоги worker:
+
+```json
+{
+  "kind": "bridge",
+  "socket": "/run/minecraft-stand/bridge.sock",
+  "token": "<токен>"
+}
+```
+
+или `tokenFile` — отдельный файл с токеном (0600). Проверка:
+
+```sh
+node cli.mjs bridge check --target ./target.json
+# {"protocolVersion":1,"peer":"ocworker","ready":true,…,"задания":[]}
+```
+
+`submit`, `wait` и `request` работают с этим target так же, как с прямым: `submit <sha256> --store <dir> --target
+./target.json --key <ключ>`, `wait <id> --target ./target.json --timeout 900 --out ./results`.
+
+### Границы
+
+- Мост не даёт отправителю прав на файлы worker: байты входов он отдаёт мосту, мост сверяет SHA256 и сам кладёт их в
+  CAS; результаты мост отдаёт списком файлов с SHA256 каждого файла, отправитель сверяет скачанные байты.
+- Задание одного отправителя другому недоступно: чтение, отмена, повтор и список заданий показывают только свои.
+- Дерево `world` в результатах по умолчанию не отдаётся; список файлов принимает `includeWorld=true`.
+- Мост не ограничивает число заданий отправителя (по умолчанию 20 незавершённых) и не заменяет права ОС: доступ к
+  socket задаёт владелец установки.
+- Пересозданный socket worker мост переживает сам: адрес worker он читает при каждом обращении.
+
 ## Однократная регистрация дистрибутивов
+
+
 
 Большие деревья (JDK, установленный загрузчик, клиент и ассеты) регистрируются в хранилище worker один раз:
 
