@@ -26,7 +26,7 @@ jobs:
       - name: Установка архива вне репозитория
         run: |
           mkdir "$RUNNER_TEMP/stand-installed"
-          tar -xzf "$RUNNER_TEMP/stand-a/"*.tar.gz -C "$RUNNER_TEMP/stand-installed"
+          node cli.mjs unpack "$RUNNER_TEMP/stand-a/"*.tar.gz --out "$RUNNER_TEMP/stand-installed"
           node cli.mjs identity > "$RUNNER_TEMP/source.json"
           node "$RUNNER_TEMP/stand-installed/"*/cli.mjs identity > "$RUNNER_TEMP/installed.json"
           cmp "$RUNNER_TEMP/source.json" "$RUNNER_TEMP/installed.json"

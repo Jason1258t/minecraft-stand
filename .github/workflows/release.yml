@@ -26,7 +26,7 @@ jobs:
           node cli.mjs archive --out dist-b
           cmp dist-a/minecraft-stand-"$TAG".tar.gz dist-b/minecraft-stand-"$TAG".tar.gz
           mkdir installed
-          tar -xzf dist-a/minecraft-stand-"$TAG".tar.gz -C installed
+          node cli.mjs unpack dist-a/minecraft-stand-"$TAG".tar.gz --out installed
           node installed/minecraft-stand-"$TAG"/cli.mjs identity > installed-identity.json
           cmp identity.json installed-identity.json
           (
@@ -43,11 +43,11 @@ jobs:
             awk -v tag="$TAG" 'index($0, "## " tag) == 1 { found = 1; next } found && /^## / { exit } found { print }' CHANGELOG.md
             printf '\nIdentity: `%s`.\n' "$(node -p "JSON.parse(require('fs').readFileSync('identity.json')).sha256")"
             printf 'Архив SHA256: `%s`.\n' "$(sha256sum dist-a/minecraft-stand-"$TAG".tar.gz | cut -d' ' -f1)"
-            printf '\nПроверены автономная очередь, отчёты заданий (каталог, индекс SQLite, публичный API), живой и архивный latest.log, ограничения чтения и безопасность пути; архив воспроизводим. Живая приёмка Minecraft на установленном master-worker не заявлена: для неё требуется безопасный sender-доступ #468.\n'
+            printf '\nПроверены автономная очередь, отчёты заданий (каталог, индекс SQLite, публичный API), живой и архивный latest.log, установка и проверка worker по манифесту (сверка SHA256 и identity, идемпотентная регистрация дистрибутивов, шаблон службы, отказ при занятой очереди), распаковка архива без системного tar; архив воспроизводим. Живая приёмка Minecraft на установленном master-worker не заявлена: для неё требуется безопасный sender-доступ #468.\n'
           } > release-notes.md
           gh release create "$TAG" \
             --verify-tag \
             --target "$GITHUB_SHA" \
-            --title "$TAG — отчёты заданий через публичный API" \
+            --title "$TAG — установка и проверка worker одной командой" \
             --notes-file release-notes.md \
             dist-a/minecraft-stand-"$TAG".tar.gz identity.json SHA256SUMS

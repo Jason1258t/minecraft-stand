@@ -13,8 +13,10 @@ import { workerRequest } from './queue-client.mjs';
 import { submitTarget, waitTarget, pullTarget } from './transport.mjs';
 import { releaseArchive } from './archive.mjs';
 import { openReports } from './reports.mjs';
+import { installStand } from './provision.mjs';
+import { extractReleaseArchive } from './untar.mjs';
 const help =
-  'Команды: identity | archive --out <dir> | validate <job.json> | capture <каталог> --store <dir> | freeze <spec.json> --store <dir> | transfer <sha256> --from <dir> --into <dir> | run <sha256> --store <dir> --work <dir> --out <dir> --worker <file> | serve --root <dir> --worker <file> [--socket <path>] | request --socket <path> < request.json | recover --root <dir> [--socket <path>] | submit <sha256> --store <dir> --target <target.json> --key <key> | wait <id> --target <target.json> [--timeout <sec>] [--out <dir>] | reports --root <dir> | report <id> --root <dir> [--out <dir>]';
+  'Команды: identity | archive --out <dir> | unpack <архив.tar.gz> --out <dir> | validate <job.json> | capture <каталог> --store <dir> | freeze <spec.json> --store <dir> | transfer <sha256> --from <dir> --into <dir> | run <sha256> --store <dir> --work <dir> --out <dir> --worker <file> | serve --root <dir> --worker <file> [--socket <path>] | request --socket <path> < request.json | recover --root <dir> [--socket <path>] | submit <sha256> --store <dir> --target <target.json> --key <key> | wait <id> --target <target.json> [--timeout <sec>] [--out <dir>] | reports --root <dir> | report <id> --root <dir> [--out <dir>] | install <манифест.json> [--check]';
 const abort = new AbortController();
 for (const event of ['SIGINT', 'SIGTERM'])
   process.on(event, () => abort.abort(new DOMException('Прогон отменён', 'AbortError')));
@@ -23,6 +25,7 @@ try {
   const required = {
     identity: [],
     archive: ['--out'],
+    unpack: ['--out'],
     validate: [],
     capture: ['--store'],
     freeze: ['--store'],
@@ -35,6 +38,7 @@ try {
     wait: ['--target'],
     reports: ['--root'],
     report: ['--root'],
+    install: [],
   }[command];
   if (!required) throw new Error(help);
   const noSubject = ['identity', 'archive', 'serve', 'request', 'recover', 'reports'].includes(command);
@@ -46,12 +50,13 @@ try {
     ...(command === 'run' ? ['--watch-stdin'] : []),
     ...(command === 'wait' ? ['--timeout', '--since', '--until', '--out'] : []),
     ...(command === 'report' ? ['--out'] : []),
+    ...(command === 'install' ? ['--check'] : []),
   ];
   const flags = {};
   while (args.length) {
     const flag = args.shift();
     if (!allowed.includes(flag) || flags[flag] !== undefined) throw new Error(help);
-    if (flag === '--watch-stdin') {
+    if (flag === '--watch-stdin' || flag === '--check') {
       flags[flag] = true;
       continue;
     }
@@ -90,6 +95,10 @@ try {
     await fs.mkdir(path.dirname(file), { recursive: true });
     await fs.writeFile(file, result0.bytes);
     result = { сообщение: 'Архив выпуска записан', файл: file, sha256: result0.sha256, файлов: result0.entries };
+  } else if (command === 'unpack') {
+    // Распаковка архива выпуска средствами самого инструмента: системный tar на части хостов не работает.
+    const entries = await extractReleaseArchive(path.resolve(subject), path.resolve(flags['--out']));
+    result = { сообщение: 'Архив распакован', каталог: path.resolve(flags['--out']), элементов: entries.length };
   } else if (command === 'validate') {
     const job = checkJob(await load(subject));
     result = { сообщение: 'Задание корректно', id: job.id, sha256: digest(job), шагов: job.steps.length };
@@ -154,6 +163,10 @@ try {
       await fs.cp(catalog.dir(report.id), destination, { recursive: true });
       result = { сообщение: 'Отчёт стенда', отчёт: report, каталог: destination };
     } else result = { сообщение: 'Отчёт стенда', отчёт: report };
+  } else if (command === 'install') {
+    // Установка и диагностика самостоятельного worker по манифесту: выпуск, дистрибутивы, служба, профиль.
+    result = await installStand(await load(subject), { check: flags['--check'] === true });
+    if (result.проблемы.length) process.exitCode = 1;
   } else {
     result = await runJob(
       { sha256: subject },
