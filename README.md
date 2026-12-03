@@ -16,18 +16,28 @@ CLI и MCP `stand_submit declaration=…`.
 ```sh
 node cli.mjs identity
 node cli.mjs archive --out ./dist
+node cli.mjs unpack ./dist/minecraft-stand-0.9.0.tar.gz --out /tmp/stand
 node cli.mjs validate job.json
 node cli.mjs capture ./jdk21 --store /var/lib/minecraft-stand/store
 node cli.mjs freeze spec.json --store ./sender
 node cli.mjs transfer <SHA256 задания> --from ./sender --into ./worker-store
 node cli.mjs run <SHA256 задания> --store ./worker-store --work ./work --out ./results --worker ./worker.json
+node cli.mjs install install.json [--check]
 node cli.mjs reports --root /var/lib/minecraft-stand
 node cli.mjs report stand-<id> --root /var/lib/minecraft-stand --out ./report
 ```
 
 `archive` собирает воспроизводимый архив выпуска: имена, права и время в заголовках фиксированы, поэтому один и тот
-же код даёт одинаковый SHA256 на любой машине. Установка и обновление — [INSTALL.md](INSTALL.md), перенос в отдельный
-проект — [MIGRATION.md](MIGRATION.md).
+же код даёт одинаковый SHA256 на любой машине. `unpack` распаковывает такой архив средствами самого инструмента:
+системный `tar` на части Linux-хостов не работает (`openat2` → ENOSYS). Установка и обновление — [INSTALL.md](INSTALL.md),
+перенос в отдельный проект — [MIGRATION.md](MIGRATION.md).
+
+`install` — повторяемая установка и проверка самостоятельного worker по манифесту: архив сверяется по SHA256, ставится
+в отдельный неизменяемый каталог выпуска, сверяется identity кода, дистрибутивы регистрируются в хранилище идемпотентно,
+пишутся конфигурация worker, шаблон systemd-службы, профиль и sender target. Переключение службы — только когда все
+объявленные очереди свободны; при неудачном старте прежний unit возвращается. `install --check` ничего не пишет и
+сообщает о состоянии: identity, очереди, служба, недоступные пути исторических результатов. Формат манифеста и границы
+поддержки — [INSTALL.md](INSTALL.md).
 
 `identity` печатает версию и SHA256 установленного runner по его коду и package.json. Устанавливайте каждый выпуск
 в отдельный неизменяемый каталог; обновление каталога во время прогона не поддерживается. Worker и runner сейчас

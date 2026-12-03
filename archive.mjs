@@ -32,7 +32,7 @@ export async function releaseFiles(root) {
   return files;
 }
 
-function header(name, size, mode) {
+function header(name, size, mode, type = '0') {
   const block = Buffer.alloc(512, 0);
   block.write(name.slice(0, 100), 0, 'utf8');
   block.write(mode.toString(8).padStart(7, '0'), 100, 'utf8');
@@ -41,7 +41,7 @@ function header(name, size, mode) {
   block.write(size.toString(8).padStart(11, '0'), 124, 'utf8');
   block.write(MTIME.toString(8).padStart(11, '0'), 136, 'utf8');
   block.write('        ', 148, 'utf8'); // контрольная сумма считается по пробелам
-  block.write('0', 156, 'utf8');
+  block.write(type, 156, 'utf8');
   block.write('ustar\0', 257, 'utf8');
   block.write('00', 263, 'utf8');
   block.write('root', 265, 'utf8');
@@ -67,7 +67,8 @@ export async function releaseArchive(root, { prefix = null } = {}) {
   }
   const base = prefix ?? `minecraft-stand-${pkg.version}`;
   const parts = [];
-  for (const directory of [...directories].sort()) parts.push(header(`${base}/${directory}/`, 0, DIR_MODE));
+  // Каталоги помечаются признаком каталога ('5'): иначе часть распаковщиков считает их файлами.
+  for (const directory of [...directories].sort()) parts.push(header(`${base}/${directory}/`, 0, DIR_MODE, '5'));
   for (const file of files) {
     const bytes = await fs.readFile(path.join(root, file));
     parts.push(header(`${base}/${file}`, bytes.length, MODE), bytes, padding(bytes.length));

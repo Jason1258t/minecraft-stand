@@ -9,24 +9,109 @@ Firebase, ни git, ни сборки нет. Каталог пакета — и
 
 ```sh
 node cli.mjs archive --out ~/releases
-# {"сообщение":"Архив выпуска записан","файл":"…/minecraft-stand-0.7.0.tar.gz","sha256":"…","файлов":41}
+# {"сообщение":"Архив выпуска записан","файл":"…/minecraft-stand-0.9.0.tar.gz","sha256":"…","файлов":41}
 ```
 
 Один и тот же код даёт один и тот же SHA256 на любой машине: имена, права и время в заголовках архива фиксированы.
 Сверяйте этот SHA256 у себя и на worker — так видно, что запущена ровно та версия, которая проверялась.
 
+Распаковать архив можно самим инструментом — системный `tar` на части Linux-хостов не работает (`openat2` → ENOSYS):
+
+```sh
+node cli.mjs unpack ~/releases/minecraft-stand-0.9.0.tar.gz --out /tmp/stand
+```
+
 ## Worker
 
 ```sh
 sudo mkdir -p /opt/minecraft-stand && sudo chown "$USER" /opt/minecraft-stand
-tar -xzf minecraft-stand-0.7.0.tar.gz -C /opt/minecraft-stand
-mv /opt/minecraft-stand/minecraft-stand-0.7.0 /opt/minecraft-stand/0.7.0
-chmod -R a-w /opt/minecraft-stand/0.7.0      # каталог выпуска не меняется во время прогона
-node /opt/minecraft-stand/0.7.0/cli.mjs identity
+node cli.mjs unpack minecraft-stand-0.9.0.tar.gz --out /opt/minecraft-stand
+mv /opt/minecraft-stand/minecraft-stand-0.9.0 /opt/minecraft-stand/0.9.0
+chmod -R a-w /opt/minecraft-stand/0.9.0      # каталог выпуска не меняется во время прогона
+node /opt/minecraft-stand/0.9.0/cli.mjs identity
 ```
 
 `identity` печатает версию и SHA256 установленного кода. Устанавливайте каждый выпуск в отдельный каталог: обновление
 во время прогона не поддерживается, а старая версия нужна, пока живы её задания.
+
+## Установка одной командой
+
+`install` повторяет те же шаги по манифесту: сверяет архив, ставит выпуск в отдельный неизменяемый каталог,
+регистрирует дистрибутивы, пишет конфигурацию worker, шаблон службы, профиль и sender target. Тот же манифест
+с `--check` только читает состояние и ничего не пишет.
+
+```sh
+node /opt/minecraft-stand/0.9.0/cli.mjs install /etc/minecraft-stand/install.json
+node /opt/minecraft-stand/0.9.0/cli.mjs install /etc/minecraft-stand/install.json --check
+```
+
+Манифест — обычный JSON; все пути абсолютные.
+
+```json
+{
+  "schemaVersion": 1,
+  "release": { "archive": "/srv/releases/minecraft-stand-0.9.0.tar.gz", "sha256": "<SHA256 архива>" },
+  "installRoot": "/home/user/.local/lib/minecraft-stand",
+  "worker": {
+    "path": "/home/user/.local/lib/minecraft-stand/worker.json",
+    "memoryMiB": 16384,
+    "capabilities": ["java21", "display"]
+  },
+  "service": {
+    "name": "minecraft-stand.service",
+    "root": "/home/user/tfc-stand/queue",
+    "socket": "/home/user/tfc-stand/queue/worker.sock",
+    "unitPath": "/home/user/.config/systemd/user/minecraft-stand.service",
+    "description": "Minecraft Stand",
+    "env": { "JAVA_HOME": "/home/user/.local/opt/tfc-stand/java" },
+    "activate": "restart"
+  },
+  "distributions": [{ "id": "java21", "path": "/home/user/.local/opt/tfc-stand/java" }],
+  "store": "/home/user/tfc-stand/queue/store",
+  "queues": [
+    { "id": "sdk", "kind": "socket", "socket": "/home/user/tfc-stand/queue/worker.sock" },
+    { "id": "legacy", "kind": "files", "root": "/home/user/tfc-stand/queue" }
+  ],
+  "profile": {
+    "path": "/home/user/tfc-stand/profile.json",
+    "values": { "storeRoot": "/home/user/tfc-stand/queue/store" },
+    "runnerRoot": true,
+    "identity": true
+  },
+  "target": {
+    "path": "/home/user/.config/tfc/minecraft-stand-target.json",
+    "values": {
+      "kind": "local",
+      "socket": "/home/user/tfc-stand/queue/worker.sock",
+      "storeRoot": "/home/user/tfc-stand/queue/store"
+    }
+  }
+}
+```
+
+- `release.sha256` обязателен: несовпадение останавливает установку до распаковки. `release.identity` (необязательно)
+  сверяет версию и код выпуска.
+- Каталог выпуска: `<installRoot>/<версия>-<первые 8 символов identity>`, права только на чтение. Повторный запуск
+  ничего не меняет: тот же выпуск и тот же зарегистрированный дистрибутив.
+- `distributions` регистрируются в `store` один раз: тот же байт — тот же SHA256. Состояние регистраций — `<installRoot>/install-state.json`.
+- `queues` описывают очереди, которые должны быть свободны перед переключением: `socket` — состояние из control API worker,
+  `files` — состояния заданий и `current.json` в каталоге очереди.
+- `service.activate`: `"restart"` — перезапустить службу на новом выпуске, `"enable"` — включить и запустить, отсутствует —
+  только записать unit. Переключение отказывает, если занята любая объявленная очередь; если worker не поднялся, прежний
+  unit возвращается.
+- `profile` и `target` пишутся атомарно (временный файл и переименование). В профиль подставляются `runnerRoot` и
+  `identity` установленного выпуска — профиль не может указывать на другой код.
+- `install --check` ничего не пишет и сообщает о проблемах: занятые очереди, незаписанный профиль, недоступные пути
+  исторических результатов.
+
+### Границы
+
+- Linux worker с systemd user service; macOS sender — только `target` и `profile` без службы. Нативный Windows не принят.
+- Инструмент не управляет чужими службами, cron, frontend и учётными данными: переключение frontend и его откат —
+  дело владельца установки.
+- Старые выпуски не удаляются: их паспорта и результаты ссылаются на прежний каталог. Удаление — вручную, после
+  `chmod -R u+w <каталог>`.
+- Профиль и sender target — обычные JSON-файлы: их формат задаёт владелец установки, ядро лишь записывает их атомарно.
 
 Конфигурация worker (`worker.json`):
 
