@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { ArtifactStore } from './store.mjs';
 import { jobClosure } from './bundle.mjs';
 import { checkJob } from './job.mjs';
+import { collectReportFiles, openReports } from './reports.mjs';
 import { digest } from './passport.mjs';
 import { installedIdentity } from './identity.mjs';
 import { processIdentity, processAlive, recordProcess } from './process-identity.mjs';
@@ -72,6 +73,7 @@ export async function serveQueue({ root, worker, socket = path.join(root, 'worke
   await fs.mkdir(jobsRoot, { recursive: true, mode: 0o700 });
   const store = new ArtifactStore(path.join(root, 'store'));
   await store.init();
+  const reports = await openReports(root);
   const identity = await installedIdentity();
   worker = { ...worker, identity: { ...identity, protocolVersion: 1 } };
   const jobs = new Map(),
@@ -106,6 +108,17 @@ export async function serveQueue({ root, worker, socket = path.join(root, 'worke
       reply.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
       reply.end(JSON.stringify(value));
     }
+  };
+  const raw = (reply, bytes, { type = 'application/octet-stream', name = null } = {}) => {
+    if (reply.destroyed || reply.writableEnded) return;
+    const headers = {
+      'Content-Type': type,
+      'Content-Length': bytes.length,
+      'X-Content-Type-Options': 'nosniff',
+    };
+    if (name) headers['Content-Disposition'] = `attachment; filename*=UTF-8''${encodeURIComponent(name)}`;
+    reply.writeHead(200, headers);
+    reply.end(bytes);
   };
   const view = async (job, since = 0) => ({
     job: { ...job },
@@ -204,6 +217,44 @@ export async function serveQueue({ root, worker, socket = path.join(root, 'worke
         });
       });
     });
+  /**
+   * Отчёт о задании: имя, timestamp, решение модели и итог приёмки, рядом — файлы задания.
+   * Отчёт не влияет на исход задания: ошибка сборки отчёта пишется в журнал worker.
+   */
+  const formReport = async (job) => {
+    if (!TERMINAL.has(job.state)) return null;
+    const existing = reports.byJob(job.id);
+    if (existing) return existing;
+    const declaration = await store.json(job.ref).catch(() => null);
+    const files = await collectReportFiles({ output: job.output, declaration, store });
+    const report = await reports.add({
+      id: job.id,
+      createdAt: Date.now(),
+      name: String(declaration?.report?.name ?? job.name ?? job.id).slice(0, 200),
+      decision: String(declaration?.report?.decision ?? job.note ?? ''),
+      verdict: job.verdict ?? 'unknown',
+      jobId: job.id,
+      author: String(job.by ?? ''),
+      job: {
+        id: job.id,
+        name: job.name,
+        by: job.by,
+        note: job.note,
+        state: job.state,
+        createdAt: job.createdAt,
+        finishedAt: job.finishedAt,
+        ref: job.ref,
+      },
+      steps: (declaration?.steps ?? job.steps ?? []).map((step) => ({ id: step.id, kind: step.kind })),
+      files,
+    });
+    await serial(async () => {
+      job.report = report.id;
+      await persist(job);
+      notify();
+    });
+    return report;
+  };
   const pump = async () => {
     while (!stopping) {
       const job = await serial(async () => {
@@ -235,6 +286,10 @@ export async function serveQueue({ root, worker, socket = path.join(root, 'worke
         Object.assign(job, patch);
         active = null;
         notify();
+      });
+      // Отчёт собирается вне serial: копирование файлов не задерживает управление очередью.
+      await formReport(job).catch((error) => {
+        process.stderr.write(`Отчёт ${job.id} не собран: ${error.message}\n`);
       });
     }
   };
@@ -482,6 +537,28 @@ export async function serveQueue({ root, worker, socket = path.join(root, 'worke
         return response(reply, { jobs: [...jobs.values()].slice(-100), current: active?.job.id ?? null, identity });
       if (url.pathname === '/jobs' && request.method === 'POST')
         return response(reply, await submit(await bodyJSON(request)));
+      // --- отчёты: единый каталог worker (SQLite + файлы), читается тем же control API
+      if (url.pathname === '/reports' && request.method === 'GET') {
+        const limit = Number(url.searchParams.get('limit') ?? 200);
+        return response(reply, { reports: reports.list({ limit: Number.isSafeInteger(limit) ? limit : 200 }) });
+      }
+      const reportMatch = /^\/reports\/(stand-[a-f0-9-]+)(?:\/(content))?$/.exec(url.pathname);
+      if (reportMatch) {
+        const report = reports.get(reportMatch[1]);
+        if (!report) throw new Error(`Нет отчёта ${reportMatch[1]}`);
+        if (!reportMatch[2]) return response(reply, { report });
+        const file = reports.file(report.id, url.searchParams.get('file') ?? '');
+        if (!file) throw new Error('Нет такого файла отчёта');
+        const bytes = await fs.readFile(file.path);
+        const type = file.path.endsWith('.png')
+          ? 'image/png'
+          : file.path.endsWith('.json')
+            ? 'application/json; charset=utf-8'
+            : file.path.endsWith('.log') || file.path.endsWith('.txt')
+              ? 'text/plain; charset=utf-8'
+              : 'application/octet-stream';
+        return raw(reply, bytes, { type, name: file.path.split('/').pop() });
+      }
       const match = /^\/jobs\/(stand-[a-f0-9-]+)(?:\/(wait|cancel|retry|log))?$/.exec(url.pathname);
       if (!match) throw new Error('Неизвестный запрос worker');
       const job = get(match[1]),
@@ -514,25 +591,26 @@ export async function serveQueue({ root, worker, socket = path.join(root, 'worke
     for (const id of (await fs.readdir(jobsRoot)).filter((name) => QUEUE_ID.test(name)).sort()) {
       const job = await readJSON(path.join(dir(id), 'job.json'));
       if (job.id !== id || !job.key || !job.ref) throw new Error(`Повреждено задание ${id}`);
+      // Каталог результатов задания известен и после перезапуска — из него берутся файлы отчёта.
+      const resultsRoot = path.join(dir(id), 'results');
+      if (await existing(resultsRoot))
+        for (const name of await fs.readdir(resultsRoot)) {
+          const passportFile = path.join(resultsRoot, name, 'passport.json');
+          if (await existing(passportFile)) {
+            recordOutput(job, (await readJSON(passportFile)).runId);
+            const resultFile = path.join(job.output, 'result.json');
+            if (await existing(resultFile)) {
+              job.resultFile = resultFile;
+              job.verdict = (await readJSON(resultFile)).verdict;
+            }
+          }
+        }
       if (job.state === 'running') {
         const runnerFile = path.join(dir(id), 'runner.json');
         const owner = (await existing(runnerFile)) ? await readJSON(runnerFile) : null;
         // Без записи runner gate START ещё не мог быть отправлен: JVM не запускалась.
         if (owner && processAlive(owner))
           throw new Error(`Предыдущий исполнитель ${id} ещё работает; дождитесь его остановки`);
-        const resultsRoot = path.join(dir(id), 'results');
-        if (await existing(resultsRoot))
-          for (const name of await fs.readdir(resultsRoot)) {
-            const passportFile = path.join(resultsRoot, name, 'passport.json');
-            if (await existing(passportFile)) {
-              recordOutput(job, (await readJSON(passportFile)).runId);
-              const resultFile = path.join(job.output, 'result.json');
-              if (await existing(resultFile)) {
-                job.resultFile = resultFile;
-                job.verdict = (await readJSON(resultFile)).verdict;
-              }
-            }
-          }
         // Потомки JVM отдельно записаны самим runner.
         const inspect = async (base) => {
           if (!(await existing(base))) return;
@@ -565,6 +643,13 @@ export async function serveQueue({ root, worker, socket = path.join(root, 'worke
     ready = true;
     await fs.rm(startup, { recursive: true });
     startupHeld = false;
+    // Отчёты заданий, завершённых до перезапуска worker, дособираются при старте.
+    for (const job of loaded) {
+      if (!TERMINAL.has(job.state)) continue;
+      await formReport(job).catch((error) => {
+        process.stderr.write(`Отчёт ${job.id} не собран: ${error.message}\n`);
+      });
+    }
     kick();
     await new Promise((resolve) => {
       wakeStop = resolve;

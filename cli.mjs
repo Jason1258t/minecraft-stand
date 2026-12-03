@@ -12,8 +12,9 @@ import { serveQueue, recoverSocket } from './queue.mjs';
 import { workerRequest } from './queue-client.mjs';
 import { submitTarget, waitTarget, pullTarget } from './transport.mjs';
 import { releaseArchive } from './archive.mjs';
+import { openReports } from './reports.mjs';
 const help =
-  'Команды: identity | archive --out <dir> | validate <job.json> | capture <каталог> --store <dir> | freeze <spec.json> --store <dir> | transfer <sha256> --from <dir> --into <dir> | run <sha256> --store <dir> --work <dir> --out <dir> --worker <file> | serve --root <dir> --worker <file> [--socket <path>] | request --socket <path> < request.json | recover --root <dir> [--socket <path>] | submit <sha256> --store <dir> --target <target.json> --key <key> | wait <id> --target <target.json> [--timeout <sec>] [--out <dir>]';
+  'Команды: identity | archive --out <dir> | validate <job.json> | capture <каталог> --store <dir> | freeze <spec.json> --store <dir> | transfer <sha256> --from <dir> --into <dir> | run <sha256> --store <dir> --work <dir> --out <dir> --worker <file> | serve --root <dir> --worker <file> [--socket <path>] | request --socket <path> < request.json | recover --root <dir> [--socket <path>] | submit <sha256> --store <dir> --target <target.json> --key <key> | wait <id> --target <target.json> [--timeout <sec>] [--out <dir>] | reports --root <dir> | report <id> --root <dir> [--out <dir>]';
 const abort = new AbortController();
 for (const event of ['SIGINT', 'SIGTERM'])
   process.on(event, () => abort.abort(new DOMException('Прогон отменён', 'AbortError')));
@@ -32,9 +33,11 @@ try {
     recover: ['--root'],
     submit: ['--store', '--target', '--key'],
     wait: ['--target'],
+    reports: ['--root'],
+    report: ['--root'],
   }[command];
   if (!required) throw new Error(help);
-  const noSubject = ['identity', 'archive', 'serve', 'request', 'recover'].includes(command);
+  const noSubject = ['identity', 'archive', 'serve', 'request', 'recover', 'reports'].includes(command);
   const subject = noSubject ? null : args.shift();
   if (!noSubject && !subject) throw new Error(help);
   const allowed = [
@@ -42,6 +45,7 @@ try {
     ...(['serve', 'recover'].includes(command) ? ['--socket'] : []),
     ...(command === 'run' ? ['--watch-stdin'] : []),
     ...(command === 'wait' ? ['--timeout', '--since', '--until', '--out'] : []),
+    ...(command === 'report' ? ['--out'] : []),
   ];
   const flags = {};
   while (args.length) {
@@ -137,6 +141,19 @@ try {
       if (input.length > 1024 * 1024) throw new Error('Запрос слишком большой');
     }
     result = await workerRequest(flags['--socket'], { ...JSON.parse(input), signal: abort.signal });
+  } else if (command === 'reports') {
+    const catalog = await openReports(flags['--root']);
+    result = { сообщение: 'Отчёты стенда', каталог: catalog.root, отчёты: catalog.list({ limit: 500 }) };
+  } else if (command === 'report') {
+    const catalog = await openReports(flags['--root']);
+    const report = catalog.get(subject);
+    if (!report) throw new Error(`Нет отчёта ${subject}`);
+    if (flags['--out']) {
+      const destination = path.resolve(flags['--out']);
+      await fs.mkdir(destination, { recursive: true });
+      await fs.cp(catalog.dir(report.id), destination, { recursive: true });
+      result = { сообщение: 'Отчёт стенда', отчёт: report, каталог: destination };
+    } else result = { сообщение: 'Отчёт стенда', отчёт: report };
   } else {
     result = await runJob(
       { sha256: subject },

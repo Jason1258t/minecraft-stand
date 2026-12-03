@@ -43,11 +43,11 @@ jobs:
             awk -v tag="$TAG" 'index($0, "## " tag) == 1 { found = 1; next } found && /^## / { exit } found { print }' CHANGELOG.md
             printf '\nIdentity: `%s`.\n' "$(node -p "JSON.parse(require('fs').readFileSync('identity.json')).sha256")"
             printf 'Архив SHA256: `%s`.\n' "$(sha256sum dist-a/minecraft-stand-"$TAG".tar.gz | cut -d' ' -f1)"
-            printf '\nПроверены автономная очередь, живой и архивный latest.log, ограничения чтения и безопасность пути; архив воспроизводим. Живая приёмка Minecraft на установленном master-worker не заявлена: для неё требуется безопасный sender-доступ #468.\n'
+            printf '\nПроверены автономная очередь, отчёты заданий (каталог, индекс SQLite, публичный API), живой и архивный latest.log, ограничения чтения и безопасность пути; архив воспроизводим. Живая приёмка Minecraft на установленном master-worker не заявлена: для неё требуется безопасный sender-доступ #468.\n'
           } > release-notes.md
           gh release create "$TAG" \
             --verify-tag \
             --target "$GITHUB_SHA" \
-            --title "$TAG — живой latest.log через публичный API" \
+            --title "$TAG — отчёты заданий через публичный API" \
             --notes-file release-notes.md \
             dist-a/minecraft-stand-"$TAG".tar.gz identity.json SHA256SUMS

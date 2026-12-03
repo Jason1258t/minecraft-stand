@@ -21,6 +21,8 @@ node cli.mjs capture ./jdk21 --store /var/lib/minecraft-stand/store
 node cli.mjs freeze spec.json --store ./sender
 node cli.mjs transfer <SHA256 задания> --from ./sender --into ./worker-store
 node cli.mjs run <SHA256 задания> --store ./worker-store --work ./work --out ./results --worker ./worker.json
+node cli.mjs reports --root /var/lib/minecraft-stand
+node cli.mjs report stand-<id> --root /var/lib/minecraft-stand --out ./report
 ```
 
 `archive` собирает воспроизводимый архив выпуска: имена, права и время в заголовках фиксированы, поэтому один и тот
@@ -233,6 +235,26 @@ CLI отменяет подготовку/процесс. При останов�
 последовательных кадра видимого TitleScreen без loading overlay с интервалом не менее секунды. Для мира или сцены
 выбирайте `menu: false`: защиту это не отключает. OptiCore исключается лишь для точной проверенной пары
 `Opticores-1.0.9 - Neoforge-1.21.1.jar` + `sodium-neoforge-0.8.13-beta.1+mc1.21.1.jar`.
+
+## Отчёты
+
+Worker складывает отчёт о каждом завершённом задании: имя, timestamp, решение модели (decision) и итог приёмки.
+Рядом с метаданными лежат файлы задания — кадры и снимки экрана, журналы, скрипты сценария, результаты и паспорт.
+Каталог — `<root>/reports/<id задания>/`, индекс — `<root>/reports.db` (SQLite). Миры и прочие тяжёлые деревья в отчёт
+не попадают; отчёт одного задания ограничен по размеру и числу файлов.
+
+Имя и решение задаёт отправитель в декларации:
+
+```json
+"report": { "name": "Печать схемы", "decision": "Смотрю меню, потом печатаю creative и повторяю" }
+```
+
+Без блока `report` отчёт называется как задание, а решение берётся из `note` постановки. Отчёт не меняет исход
+задания: если он не собрался, worker пишет причину в свой журнал, а задание остаётся с прежним исходом.
+
+Публичный API worker: `GET /reports` — список, `GET /reports/<id>` — метаданные и файлы, `GET /reports/<id>/content?file=<имя>`
+— байты файла отчёта. Локально тот же каталог читается без worker: `node cli.mjs reports --root <dir>` и
+`node cli.mjs report <id> --root <dir> [--out <dir>]`.
 
 ## Совместимость и проверенный объём
 
