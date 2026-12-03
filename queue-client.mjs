@@ -49,3 +49,35 @@ export function workerRequest(
     request.end(data);
   });
 }
+
+/** Байты файла worker (например, содержимое отчёта): ответ не разбирается как JSON. */
+export function workerRequestBytes(socketPath, { path = '/health', timeoutSeconds = 30, signal } = {}) {
+  if (!Number.isFinite(timeoutSeconds) || timeoutSeconds < 0 || timeoutSeconds > 3700)
+    throw new Error('Некорректный timeout запроса worker');
+  return new Promise((resolve, reject) => {
+    const request = http.request({ signal, socketPath, path, method: 'GET' }, (response) => {
+      const chunks = [];
+      let bytes = 0;
+      response.on('data', (chunk) => {
+        bytes += chunk.length;
+        if (bytes > 64 * 1024 * 1024) {
+          request.destroy(new Error('Файл worker слишком большой'));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      response.on('error', reject);
+      response.on('end', () => {
+        if (response.statusCode !== 200) reject(new Error(`Worker: HTTP ${response.statusCode}`));
+        else resolve(Buffer.concat(chunks));
+      });
+    });
+    request.on('error', reject);
+    const timer = setTimeout(
+      () => request.destroy(new Error('Истекло время ожидания ответа worker')),
+      (timeoutSeconds + 10) * 1000,
+    );
+    request.on('close', () => clearTimeout(timer));
+    request.end();
+  });
+}

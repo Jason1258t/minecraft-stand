@@ -84,6 +84,17 @@ export function checkJob(job) {
     seen.add(step.id);
     outputs.set(step.id, step.artifacts);
   }
+  // Отчёт о задании: имя и решение модели попадают в каталог отчётов worker.
+  if (job.report !== undefined) {
+    if (!job.report || typeof job.report !== 'object' || Array.isArray(job.report)) invalid('report — объект');
+    if (job.report.name !== undefined && (typeof job.report.name !== 'string' || !job.report.name.trim()))
+      invalid('report.name — название отчёта');
+    if (job.report.name !== undefined && job.report.name.length > 200) invalid('report.name — до 200 символов');
+    if (job.report.decision !== undefined && typeof job.report.decision !== 'string')
+      invalid('report.decision — текст решения');
+    if (job.report.decision !== undefined && job.report.decision.length > 8000)
+      invalid('report.decision — до 8000 символов');
+  }
   canonicalJson(job);
   return job;
 }
