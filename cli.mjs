@@ -2,6 +2,7 @@
 /** Самостоятельный вход: фиксация, доставка и исполнение без checkout. */
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { randomBytes } from 'node:crypto';
 import { checkJob } from './job.mjs';
 import { digest } from './passport.mjs';
 import { ArtifactStore } from './store.mjs';
@@ -11,18 +12,26 @@ import { runJob } from './runner.mjs';
 import { serveQueue, recoverSocket } from './queue.mjs';
 import { workerRequest } from './queue-client.mjs';
 import { submitTarget, waitTarget, pullTarget } from './transport.mjs';
+import { serveBridge } from './bridge.mjs';
+import { bridgeCheck } from './bridge-client.mjs';
 import { releaseArchive } from './archive.mjs';
 import { openReports } from './reports.mjs';
 import { installStand } from './provision.mjs';
 import { extractReleaseArchive } from './untar.mjs';
 const help =
-  'Команды: identity | archive --out <dir> | unpack <архив.tar.gz> --out <dir> | validate <job.json> | capture <каталог> --store <dir> | freeze <spec.json> --store <dir> | transfer <sha256> --from <dir> --into <dir> | run <sha256> --store <dir> --work <dir> --out <dir> --worker <file> | serve --root <dir> --worker <file> [--socket <path>] | request --socket <path> < request.json | recover --root <dir> [--socket <path>] | submit <sha256> --store <dir> --target <target.json> --key <key> | wait <id> --target <target.json> [--timeout <sec>] [--out <dir>] | reports --root <dir> | report <id> --root <dir> [--out <dir>] | install <манифест.json> [--check]';
+  'Команды: identity | archive --out <dir> | unpack <архив.tar.gz> --out <dir> | validate <job.json> | capture <каталог> --store <dir> | freeze <spec.json> --store <dir> | transfer <sha256> --from <dir> --into <dir> | run <sha256> --store <dir> --work <dir> --out <dir> --worker <file> | serve --root <dir> --worker <file> [--socket <path>] | request --socket <path> < request.json | recover --root <dir> [--socket <path>] | submit <sha256> --store <dir> --target <target.json> --key <key> | wait <id> --target <target.json> [--timeout <sec>] [--out <dir>] | reports --root <dir> | report <id> --root <dir> [--out <dir>] | install <манифест.json> [--check] | bridge serve --root <dir> --socket <path> --worker-socket <path> --peers <file> [--mode <octal>] | bridge token | bridge check --target <target.json>';
+/** Подкоманды моста: собственные обязательные и дополнительные ключи. */
+const BRIDGE = {
+  serve: { required: ['--root', '--socket', '--worker-socket', '--peers'], allowed: ['--mode'] },
+  token: { required: [], allowed: [] },
+  check: { required: ['--target'], allowed: [] },
+};
 const abort = new AbortController();
 for (const event of ['SIGINT', 'SIGTERM'])
   process.on(event, () => abort.abort(new DOMException('Прогон отменён', 'AbortError')));
 try {
   const [command, ...args] = process.argv.slice(2);
-  const required = {
+  let required = {
     identity: [],
     archive: ['--out'],
     unpack: ['--out'],
@@ -39,13 +48,20 @@ try {
     reports: ['--root'],
     report: ['--root'],
     install: [],
+    bridge: [],
   }[command];
   if (!required) throw new Error(help);
   const noSubject = ['identity', 'archive', 'serve', 'request', 'recover', 'reports'].includes(command);
   const subject = noSubject ? null : args.shift();
   if (!noSubject && !subject) throw new Error(help);
+  if (command === 'bridge') {
+    const sub = BRIDGE[subject];
+    if (!sub) throw new Error(help);
+    required = sub.required;
+  }
   const allowed = [
     ...required,
+    ...(command === 'bridge' ? BRIDGE[subject].allowed : []),
     ...(['serve', 'recover'].includes(command) ? ['--socket'] : []),
     ...(command === 'run' ? ['--watch-stdin'] : []),
     ...(command === 'wait' ? ['--timeout', '--since', '--until', '--out'] : []),
@@ -167,6 +183,24 @@ try {
     // Установка и диагностика самостоятельного worker по манифесту: выпуск, дистрибутивы, служба, профиль.
     result = await installStand(await load(subject), { check: flags['--check'] === true });
     if (result.проблемы.length) process.exitCode = 1;
+  } else if (command === 'bridge') {
+    if (subject === 'serve') {
+      // Мост отправителя: служба владельца очереди, свой socket и токены отправителей.
+      result = {
+        сообщение: 'Мост остановлен',
+        socket: path.resolve(flags['--socket']),
+        владелец: path.resolve(flags['--root']),
+      };
+      await serveBridge({
+        root: flags['--root'],
+        socket: flags['--socket'],
+        workerSocket: flags['--worker-socket'],
+        peers: await load(flags['--peers']),
+        mode: flags['--mode'] ? parseInt(flags['--mode'], 8) : 0o660,
+        signal: abort.signal,
+      });
+    } else if (subject === 'token') result = { токен: randomBytes(32).toString('hex') };
+    else if (subject === 'check') result = await bridgeCheck(await load(flags['--target']));
   } else {
     result = await runJob(
       { sha256: subject },

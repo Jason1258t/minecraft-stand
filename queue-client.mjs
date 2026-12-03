@@ -11,6 +11,8 @@ export function workerRequest(
     const request = http.request(
       {
         signal,
+        // Соединение не переиспользуется: socket worker пересоздаётся при перезапуске службы.
+        agent: false,
         socketPath,
         path,
         method,
@@ -55,7 +57,7 @@ export function workerRequestBytes(socketPath, { path = '/health', timeoutSecond
   if (!Number.isFinite(timeoutSeconds) || timeoutSeconds < 0 || timeoutSeconds > 3700)
     throw new Error('Некорректный timeout запроса worker');
   return new Promise((resolve, reject) => {
-    const request = http.request({ signal, socketPath, path, method: 'GET' }, (response) => {
+    const request = http.request({ signal, agent: false, socketPath, path, method: 'GET' }, (response) => {
       const chunks = [];
       let bytes = 0;
       response.on('data', (chunk) => {

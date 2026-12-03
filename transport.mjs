@@ -1,9 +1,18 @@
-/** Общая доставка client/server: локальный socket или SSH к установленному CLI, без git/копирования кода. */
+/** Общая доставка client/server: локальный socket, SSH к установленному CLI или мост отправителя. */
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { workerRequest } from './queue-client.mjs';
+import {
+  bridgeRequest,
+  bridgeRequestBytes,
+  bridgeToken,
+  bridgeUpload,
+  digestBytes,
+  filePath,
+  resultPath,
+} from './bridge-client.mjs';
 import { jobClosure, transferJob } from './bundle.mjs';
 import { ArtifactStore } from './store.mjs';
 export const quote = (value) => `'${String(value).replace(/'/g, "'\\''")}'`;
@@ -89,7 +98,18 @@ function run(command, args, { input = null, signal, timeoutSeconds = 3600 } = {}
   });
 }
 export function checkTarget(target) {
-  if (!['local', 'ssh'].includes(target?.kind)) throw new Error('Target kind: local | ssh');
+  if (!['local', 'ssh', 'bridge'].includes(target?.kind)) throw new Error('Target kind: local | ssh | bridge');
+  if (target.kind === 'bridge') {
+    // Мост отправителя: свой socket и токен; пути CAS и результатов worker отправителю не нужны.
+    if (typeof target.socket !== 'string' || !target.socket.startsWith('/') || target.socket.includes('\0'))
+      throw new Error('Target socket: нужен абсолютный путь');
+    const token = typeof target.token === 'string' ? target.token : '';
+    const tokenFile = typeof target.tokenFile === 'string' ? target.tokenFile : '';
+    if (!token && !tokenFile) throw new Error('Target: нужен token или tokenFile моста');
+    if (tokenFile && (!tokenFile.startsWith('/') || tokenFile.includes('\0')))
+      throw new Error('Target tokenFile: нужен абсолютный путь');
+    return target;
+  }
   for (const name of ['socket', 'storeRoot'])
     if (typeof target[name] !== 'string' || !target[name].startsWith('/') || target[name].includes('\0'))
       throw new Error(`Target ${name}: нужен абсолютный путь`);
@@ -104,6 +124,15 @@ export function checkTarget(target) {
 export async function requestTarget(target, request, { signal } = {}) {
   checkTarget(target);
   signal?.throwIfAborted();
+  if (target.kind === 'bridge') {
+    const token = await bridgeToken(target);
+    return bridgeRequest(target.socket, {
+      ...request,
+      path: request.path === '/health' ? '/bridge/health' : `/bridge${request.path}`,
+      token,
+      signal,
+    });
+  }
   if (target.kind === 'local') return workerRequest(target.socket, { ...request, signal });
   const ssh = sshSettings(target);
   const command = [target.node, target.cli, 'request', '--socket', target.socket].map(quote).join(' ');
@@ -114,15 +143,35 @@ export async function requestTarget(target, request, { signal } = {}) {
   });
   return JSON.parse(answer.trim());
 }
+/** Байты входа через мост: мост сверяет SHA256 и сам кладёт их в CAS worker. */
+async function uploadBridge(target, source, closure, { signal } = {}) {
+  const token = await bridgeToken(target);
+  for (const input of closure) {
+    signal?.throwIfAborted();
+    const state = await bridgeRequest(target.socket, { path: `/bridge/blobs/${input.sha256}`, token, signal });
+    if (state.present && (input.size === undefined || state.size === input.size)) continue;
+    const result = await bridgeUpload(target.socket, source.file(input), {
+      sha256: input.sha256,
+      size: input.size ?? (await fs.stat(source.file(input))).size,
+      token,
+      signal,
+    });
+    if (result.sha256 !== input.sha256) throw new Error(`Мост принял другие байты входа ${input.sha256}`);
+  }
+}
 export async function submitTarget(ref, source, target, { key, note = '', by = '', signal } = {}) {
   checkTarget(target);
   const health = await requestTarget(target, { path: '/health' }, { signal });
   if (!health.ready || health.stopping) throw new Error('Worker ещё не готов');
-  if (health.storeRoot !== target.storeRoot) throw new Error('storeRoot target не совпадает с worker');
+  if (target.kind !== 'bridge' && health.storeRoot !== target.storeRoot)
+    throw new Error('storeRoot target не совпадает с worker');
   const job = await source.json(ref, { signal });
   if (job.runner.sha256 !== health.identity.sha256 || job.runner.version !== health.identity.version)
     throw new Error('Версия установленного runner не совпадает с заданием');
-  if (target.kind === 'local') await transferJob(ref, source, new ArtifactStore(target.storeRoot), { signal });
+  if (target.kind === 'bridge') {
+    const closure = [ref, ...(await jobClosure(job, source, { signal, available: true }))];
+    await uploadBridge(target, source, closure, { signal });
+  } else if (target.kind === 'local') await transferJob(ref, source, new ArtifactStore(target.storeRoot), { signal });
   else {
     const closure = [ref, ...(await jobClosure(job, source, { signal, available: true }))];
     const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'minecraft-stand-send-'));
@@ -147,11 +196,45 @@ export async function waitTarget(target, id, { timeout = 600, since = 0, until =
     { signal },
   );
 }
+/** Результаты задания через мост: список файлов и байты по одному, каждый со своим SHA256. */
+async function pullBridge(target, job, destination, { signal, maxBytes = 1024 ** 3 } = {}) {
+  const token = await bridgeToken(target);
+  const listing = await bridgeRequest(target.socket, {
+    path: `/bridge/jobs/${encodeURIComponent(job.id)}/files`,
+    token,
+    signal,
+  });
+  const files = [...(listing.files ?? [])].sort((a, b) => a.size - b.size);
+  let total = 0;
+  const skipped = [];
+  for (const file of files) {
+    signal?.throwIfAborted();
+    if (total + file.size > maxBytes) {
+      skipped.push(file.name);
+      continue;
+    }
+    const bytes = await bridgeRequestBytes(target.socket, {
+      path: `/bridge/jobs/${encodeURIComponent(job.id)}/files/${filePath(file.name)}`,
+      token,
+      signal,
+    });
+    if (bytes.length !== file.size || digestBytes(bytes) !== file.sha256)
+      throw new Error(`Мост отдал повреждённый файл ${file.name}`);
+    const target_file = resultPath(destination, file.name);
+    await fs.mkdir(path.dirname(target_file), { recursive: true });
+    await fs.writeFile(target_file, bytes);
+    total += bytes.length;
+  }
+  if (skipped.length)
+    throw new Error(`Результаты не поместились в ${maxBytes} байт; пропущено файлов: ${skipped.length}`);
+  return { total, count: files.length };
+}
 export async function pullTarget(target, job, destination, { signal } = {}) {
   checkTarget(target);
   if (!['done', 'error', 'cancelled'].includes(job.state)) return null;
   await fs.mkdir(destination, { recursive: true });
-  if (job.output && target.kind === 'local') await fs.cp(job.output, destination, { recursive: true });
+  if (target.kind === 'bridge') await pullBridge(target, job, destination, { signal });
+  else if (job.output && target.kind === 'local') await fs.cp(job.output, destination, { recursive: true });
   else if (job.output) await run('rsync', rsyncArgs(target, [`remote:${job.output}/`, `${destination}/`]), { signal });
   await fs.writeFile(path.join(destination, 'queue-job.json'), JSON.stringify(job, null, 2));
   return destination;
