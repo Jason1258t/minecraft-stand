@@ -205,6 +205,169 @@ test('пути исторических результатов проверяю�
   assert.ok(report.предупреждения.some((warning) => warning.includes(missing)));
 });
 
+/** Drop-in сетевой обвязки: как на хосте — команда запуска перекрывает unit и указывает на каталог выпуска. */
+async function makeDropIn(manifest, root) {
+  const file = path.join(
+    path.dirname(manifest.service.unitPath),
+    `${path.basename(manifest.service.unitPath)}.d`,
+    'network.conf',
+  );
+  await fs.mkdir(path.dirname(file), { recursive: true });
+  const text = [
+    '[Service]',
+    'ExecStart=',
+    `ExecStart=/usr/bin/node ${path.join(root, 'wrapper/stand-netns.mjs')} worker --proof ${path.join(root, 'proof/netns-proof.txt')} -- /usr/bin/node ${path.join(manifest.installRoot, '0.9.0-1da4e0eb/cli.mjs')} serve --root ${manifest.service.root} --worker ${manifest.worker.path}`,
+    'Environment=TFC_STAND_NETNS=inside',
+    '',
+  ].join('\n');
+  await fs.writeFile(file, text);
+  return { file, text };
+}
+
+test('drop-in сохраняет сетевую обвязку, а путь выпуска обновляется', async (context) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'minecraft-stand-install-dropin-'));
+  context.after(async () => {
+    await removeTree(root);
+  });
+  const archive = await makeArchive(root);
+  const manifest = await makeManifest(root, archive);
+  const dropIn = await makeDropIn(manifest, root);
+  manifest.service.dropIns = [{ path: dropIn.file }];
+  const report = await installStand(manifest);
+  const releaseDirectory = report.выпуск.каталог;
+  const updated = await fs.readFile(dropIn.file, 'utf8');
+  // Обвязка на месте: обёртка, файл доказательств и переменная окружения.
+  assert.match(updated, /wrapper\/stand-netns\.mjs worker --proof .*netns-proof\.txt/);
+  assert.match(updated, /Environment=TFC_STAND_NETNS=inside/);
+  // Код запускается из нового каталога выпуска.
+  assert.match(updated, new RegExp(`${releaseDirectory.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/cli\\.mjs`));
+  assert.equal(updated.includes('0.9.0-1da4e0eb'), false);
+  // Эффективная команда — из drop-in, и она указывает на новый выпуск.
+  assert.equal(report.служба.указываетНаВыпуск, true);
+  assert.ok(report.служба.команда.includes(path.join(releaseDirectory, 'cli.mjs')));
+  assert.equal(report.dropIns[0].совпадает, false);
+});
+
+test('команда drop-in задаётся манифестом, остальные строки сохраняются', async (context) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'minecraft-stand-install-dropin-command-'));
+  context.after(async () => {
+    await removeTree(root);
+  });
+  const archive = await makeArchive(root);
+  const manifest = await makeManifest(root, archive);
+  const dropIn = await makeDropIn(manifest, root);
+  manifest.service.dropIns = [
+    {
+      path: dropIn.file,
+      command: [
+        '/usr/bin/node',
+        path.join(root, 'wrapper/stand-netns.mjs'),
+        'worker',
+        '--proof',
+        path.join(root, 'proof/netns-proof.txt'),
+        '--',
+        '/usr/bin/node',
+        '{cli}',
+        'serve',
+        '--root',
+        manifest.service.root,
+      ],
+    },
+  ];
+  const report = await installStand(manifest);
+  const updated = await fs.readFile(dropIn.file, 'utf8');
+  assert.match(updated, /Environment=TFC_STAND_NETNS=inside/);
+  assert.match(updated, /ExecStart=\nExecStart=\/usr\/bin\/node .*wrapper\/stand-netns\.mjs worker --proof/);
+  assert.match(updated, new RegExp(`${report.выпуск.каталог.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/cli\\.mjs`));
+  assert.equal(report.служба.указываетНаВыпуск, true);
+});
+
+test('чужой drop-in перекрывает запуск — установка отказывается и ничего не оставляет', async (context) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'minecraft-stand-install-shadow-'));
+  context.after(async () => {
+    await removeTree(root);
+  });
+  const archive = await makeArchive(root);
+  const manifest = await makeManifest(root, archive);
+  const dropIn = await makeDropIn(manifest, root);
+  // Drop-in не объявлен в манифесте: его команда остаётся прежней.
+  await assert.rejects(() => installStand(manifest), /не указывает на новый выпуск/);
+  assert.equal(
+    await fs.readFile(manifest.service.unitPath, 'utf8').then(
+      () => true,
+      () => false,
+    ),
+    false,
+  );
+  assert.equal(await fs.readFile(dropIn.file, 'utf8'), dropIn.text);
+});
+
+test('несовпадение identity возвращает unit, drop-in, профиль и target', async (context) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'minecraft-stand-install-rollback-'));
+  context.after(async () => {
+    await removeTree(root);
+  });
+  const archive = await makeArchive(root);
+  const manifest = await makeManifest(root, archive);
+  const dropIn = await makeDropIn(manifest, root);
+  manifest.service.dropIns = [{ path: dropIn.file }];
+  manifest.service.activate = 'restart';
+  const oldUnit = '[Service]\nExecStart=/bin/true\n';
+  const oldProfile = JSON.stringify({ storeRoot: '/old/store' }, null, 2) + '\n';
+  const oldTarget = JSON.stringify({ kind: 'local', socket: '/old/worker.sock' }, null, 2) + '\n';
+  await fs.writeFile(manifest.service.unitPath, oldUnit);
+  await fs.writeFile(manifest.profile.path, oldProfile);
+  await fs.writeFile(manifest.target.path, oldTarget);
+  const restarts = [];
+  await assert.rejects(
+    () =>
+      installStand(manifest, {
+        system: {
+          systemctl: async (args) => {
+            restarts.push(args.join(' '));
+            return '';
+          },
+          serviceActive: async () => true,
+          waitHealth: async () => {
+            throw new Error('Запущен другой выпуск worker: deadbeef');
+          },
+        },
+      }),
+    /Запущен другой выпуск worker/,
+  );
+  // Прежняя настройка возвращена целиком.
+  assert.equal(await fs.readFile(manifest.service.unitPath, 'utf8'), oldUnit);
+  assert.equal(await fs.readFile(dropIn.file, 'utf8'), dropIn.text);
+  assert.equal(await fs.readFile(manifest.profile.path, 'utf8'), oldProfile);
+  assert.equal(await fs.readFile(manifest.target.path, 'utf8'), oldTarget);
+  // Прежняя служба поднята снова.
+  assert.ok(restarts.some((line) => line.includes('restart')));
+});
+
+test('проверка показывает эффективную команду и ничего не пишет', async (context) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'minecraft-stand-install-dropin-check-'));
+  context.after(async () => {
+    await removeTree(root);
+  });
+  const archive = await makeArchive(root);
+  const manifest = await makeManifest(root, archive);
+  const dropIn = await makeDropIn(manifest, root);
+  manifest.service.dropIns = [{ path: dropIn.file }];
+  const report = await installStand(manifest, { check: true });
+  assert.equal(report.режим, 'check');
+  assert.equal(report.служба.указываетНаВыпуск, false);
+  assert.ok(report.служба.команда.some((part) => part.includes('0.9.0-1da4e0eb')));
+  assert.ok(report.проблемы.some((problem) => problem.includes('не указывает на выпуск')));
+  assert.equal(await fs.readFile(dropIn.file, 'utf8'), dropIn.text);
+  assert.equal(
+    await fs.readFile(manifest.service.unitPath, 'utf8').then(
+      () => true,
+      () => false,
+    ),
+    false,
+  );
+});
+
 test('работающее задание worker запрещает переключение', async (context) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'minecraft-stand-install-live-'));
   const workerRoot = path.join(root, 'worker');

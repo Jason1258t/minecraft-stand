@@ -58,6 +58,158 @@ function absPath(value, label) {
   return path.resolve(value);
 }
 
+/** Каталог drop-in'ов systemd: рядом с unit-файлом, с тем же именем и суффиксом .d. */
+export function dropInDirectory(unitPath) {
+  return path.join(path.dirname(unitPath), `${path.basename(unitPath)}.d`);
+}
+
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** Разбор строки команды systemd: двойные кавычки и обратные слэши, как в unit-файле. */
+export function splitCommand(line) {
+  const argv = [];
+  let current = '';
+  let quoted = false;
+  let started = false;
+  for (let index = 0; index < line.length; index++) {
+    const char = line[index];
+    if (char === '\\' && index + 1 < line.length) {
+      const next = line[++index];
+      current += next === '"' || next === '\\' ? next : `\\${next}`;
+      started = true;
+      continue;
+    }
+    if (char === '"') {
+      quoted = !quoted;
+      started = true;
+      continue;
+    }
+    if (!quoted && /\s/.test(char)) {
+      if (started) argv.push(current);
+      current = '';
+      started = false;
+      continue;
+    }
+    current += char;
+    started = true;
+  }
+  if (started) argv.push(current);
+  return argv;
+}
+
+/** Кавычки аргумента команды systemd: пробелы и спецсимволы — внутри двойных кавычек. */
+export function quoteArgument(value) {
+  if (value !== '' && /^[A-Za-z0-9_@%+=:,./-]+$/.test(value)) return value;
+  return `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+}
+
+/**
+ * Группы строк unit-файла: продолжение с обратным слэшем — одна логическая строка.
+ * Пустые строки и комментарии пропускаются, секция запоминается для следующих строк.
+ */
+function unitGroups(text) {
+  const raw = String(text ?? '').split('\n');
+  const groups = [];
+  let index = 0;
+  let section = '';
+  while (index < raw.length) {
+    const start = index;
+    let logical = raw[index].trim();
+    while (logical.endsWith('\\') && index + 1 < raw.length) {
+      index += 1;
+      logical = `${logical.slice(0, -1).trim()} ${raw[index].trim()}`;
+    }
+    index += 1;
+    if (!logical || logical.startsWith('#') || logical.startsWith(';')) continue;
+    const header = /^\[(.+)\]$/.exec(logical);
+    if (header) section = header[1].trim();
+    groups.push({ start, end: index, text: logical, section });
+  }
+  return groups;
+}
+
+/** Назначения ExecStart= в секции [Service]: в порядке объявления. */
+export function execStartAssignments(text) {
+  return unitGroups(text)
+    .filter((group) => group.section === 'Service' && group.text.startsWith('ExecStart='))
+    .map((group) => group.text.slice('ExecStart='.length).trim());
+}
+
+/**
+ * Эффективная команда запуска службы: unit и drop-in'ы по правилам systemd.
+ * Пустое `ExecStart=` сбрасывает прежний список команд, следующее задаёт новую.
+ */
+export async function effectiveExecStart(unitPath) {
+  const files = [unitPath];
+  const directory = dropInDirectory(unitPath);
+  const names = (await fs.readdir(directory).catch(() => []))
+    .filter((name) => name.endsWith('.conf'))
+    .sort((a, b) => a.localeCompare(b, 'en', { numeric: true }));
+  for (const name of names) files.push(path.join(directory, name));
+  let commands = [];
+  for (const file of files) {
+    const text = await fs.readFile(file, 'utf8').catch(() => null);
+    if (text === null) continue;
+    for (const assignment of execStartAssignments(text)) {
+      if (!assignment) commands = [];
+      else commands.push(splitCommand(assignment));
+    }
+  }
+  return { commands, argv: commands[0] ?? [], files };
+}
+
+/** Каталог выпуска: <installRoot>/<версия>-<8 hex> — в нём лежит код, который запускает служба. */
+function isReleaseDirectory(name) {
+  return /-[0-9a-f]{8}$/.test(name);
+}
+
+/**
+ * Замена пути старого выпуска на новый: сетевая обвязка в drop-in остаётся,
+ * меняется только каталог кода, который запускает служба.
+ */
+export function substituteRelease(text, installRoot, releaseDirectory) {
+  const pattern = new RegExp(`${escapeRegExp(installRoot)}/([^/\\s"']+)`, 'g');
+  return String(text ?? '').replace(pattern, (match, name) => (isReleaseDirectory(name) ? releaseDirectory : match));
+}
+
+/**
+ * ExecStart в drop-in: пустая строка сбрасывает прежний список, следующая задаёт новую команду.
+ * Остальные строки файла (окружение, ограничения, отметки) сохраняются как есть.
+ */
+export function dropInWithCommand(text, argv) {
+  const command = argv.map(quoteArgument).join(' ');
+  const raw = String(text ?? '').split('\n');
+  const groups = unitGroups(text);
+  const execGroups = groups.filter((group) => group.section === 'Service' && group.text.startsWith('ExecStart='));
+  const skip = new Set();
+  for (const group of execGroups.slice(1)) for (let index = group.start; index < group.end; index++) skip.add(index);
+  const first = execGroups[0] ?? null;
+  const header = groups.find((group) => /^\[service\]$/i.test(group.text));
+  const out = [];
+  let written = false;
+  for (let index = 0; index < raw.length; index++) {
+    if (skip.has(index)) continue;
+    if (first && index === first.start) {
+      out.push('ExecStart=', `ExecStart=${command}`);
+      written = true;
+      continue;
+    }
+    if (first && index > first.start && index < first.end) continue;
+    out.push(raw[index]);
+    if (!first && header && index === header.end - 1) {
+      out.push('ExecStart=', `ExecStart=${command}`);
+      written = true;
+    }
+  }
+  if (!written) {
+    while (out.length && out.at(-1).trim() === '') out.pop();
+    out.push('', '[Service]', 'ExecStart=', `ExecStart=${command}`);
+  }
+  return `${out.join('\n').replace(/\n+$/, '')}\n`;
+}
+
 /** Проверка манифеста: только то, что нужно для установки; неизвестные поля не запрещаем. */
 export function checkManifest(manifest) {
   if (!manifest || typeof manifest !== 'object') throw new Error('Манифест установки: нужен объект JSON');
@@ -103,9 +255,26 @@ export function checkManifest(manifest) {
       healthTimeoutSeconds:
         Number.isSafeInteger(s.healthTimeoutSeconds) && s.healthTimeoutSeconds > 0 ? s.healthTimeoutSeconds : 60,
       node: s.node ? absPath(s.node, 'service.node') : null,
+      cli: s.cli ? String(s.cli) : 'cli.mjs',
+      dropIns: [],
     };
     if (!/^[A-Za-z0-9_.@-]+\.service$/.test(service.name))
       throw new Error('Манифест установки: service.name — имя systemd-службы');
+    if (!/^[\w.-]+$/.test(service.cli)) throw new Error('Манифест установки: service.cli — имя файла');
+    if (s.dropIns !== undefined) {
+      if (!Array.isArray(s.dropIns)) throw new Error('Манифест установки: service.dropIns — список');
+      const directory = dropInDirectory(service.unitPath);
+      for (const item of s.dropIns) {
+        if (!item || typeof item !== 'object') throw new Error('Манифест установки: service.dropIns — объекты');
+        const file = absPath(item.path, 'service.dropIns[].path');
+        if (path.dirname(file) !== directory)
+          throw new Error(`Манифест установки: drop-in должен лежать в каталоге ${directory}`);
+        const command = item.command === undefined ? null : item.command;
+        if (command !== null && (!Array.isArray(command) || command.some((part) => typeof part !== 'string' || !part)))
+          throw new Error('Манифест установки: service.dropIns[].command — список строк');
+        service.dropIns.push({ path: file, command });
+      }
+    }
   }
   const distributions = [];
   if (manifest.distributions !== undefined) {
@@ -317,7 +486,7 @@ async function registerDistributions(manifest, { check }) {
 
 function unitText(manifest, runnerDirectory, identity, { recover = true } = {}) {
   const service = manifest.service;
-  const cli = path.join(runnerDirectory, 'cli.mjs');
+  const cli = path.join(runnerDirectory, service.cli ?? 'cli.mjs');
   const node = service.node ?? process.execPath;
   const socket = service.socket ? ` --socket ${service.socket}` : '';
   const lines = [
@@ -359,17 +528,21 @@ async function waitHealth(socket, { identity, timeoutSeconds }) {
   const deadline = Date.now() + timeoutSeconds * 1000;
   let last = 'worker не отвечает';
   while (Date.now() < deadline) {
+    let health;
     try {
-      const health = await workerRequest(socket, { path: '/health', timeoutSeconds: 5 });
-      if (health.ready && !health.stopping) {
-        if (identity && (health.identity?.sha256 !== identity.sha256 || health.identity?.version !== identity.version))
-          throw new Error(`Запущен другой выпуск worker: ${health.identity?.sha256}`);
-        return health;
-      }
-      last = health.stopping ? 'worker останавливается' : 'worker ещё инициализируется';
+      health = await workerRequest(socket, { path: '/health', timeoutSeconds: 5 });
     } catch (error) {
       last = error.message;
+      await sleep(500);
+      continue;
     }
+    if (health.ready && !health.stopping) {
+      // Несовпадение identity — сразу отказ: ждать тут нечего, служба запустила другой код.
+      if (identity && (health.identity?.sha256 !== identity.sha256 || health.identity?.version !== identity.version))
+        throw new Error(`Запущен другой выпуск worker: ${health.identity?.sha256}`);
+      return health;
+    }
+    last = health.stopping ? 'worker останавливается' : 'worker ещё инициализируется';
     await sleep(500);
   }
   throw new Error(`Worker не готов: ${last}`);
@@ -445,12 +618,63 @@ export async function historyStatus(root) {
   };
 }
 
+/** Резервная копия файла: содержимое и права — для отката при неудачном переключении. */
+async function backupFile(file) {
+  const text = await fs.readFile(file, 'utf8').catch(() => null);
+  if (text === null) return null;
+  const mode = (await fs.stat(file).catch(() => null))?.mode ?? 0o644;
+  return { text, mode: mode & 0o777 };
+}
+
+/** Откат: прежнее содержимое возвращается, лишние файлы удаляются. */
+async function restoreFiles(backup) {
+  for (const [file, saved] of backup) {
+    if (!saved) await fs.rm(file, { force: true });
+    else await writeAtomic(file, saved.text, saved.mode);
+  }
+}
+
+/**
+ * План записи drop-in'ов: прежнее содержимое, новый текст и признак изменения.
+ * Без команды в манифесте меняется только путь каталога выпуска — обвязка остаётся как есть.
+ */
+async function planDropIns(manifest, releaseDirectory, cliPath) {
+  const plan = [];
+  for (const item of manifest.service.dropIns) {
+    const previous = await fs.readFile(item.path, 'utf8').catch(() => null);
+    let text = null;
+    if (item.command) {
+      const command = item.command.map((part) => (part === '{cli}' ? cliPath : part));
+      text = dropInWithCommand(previous ?? '', command);
+    } else if (previous !== null) {
+      text = substituteRelease(previous, manifest.installRoot, releaseDirectory);
+    }
+    plan.push({
+      path: item.path,
+      previous,
+      text,
+      есть: previous !== null,
+      совпадает: text !== null && text === previous,
+      изменится: text !== null && text !== previous,
+    });
+  }
+  return plan;
+}
+
 /**
  * Установка и проверка: без `check` — по шагам (выпуск, дистрибутивы, конфигурация, служба, профиль, target),
  * с `check` — только чтение и отчёт о состоянии.
+ *
+ * Unit, drop-in'ы, профиль и target — одна настройка: она пишется целиком, а при неудачном переключении
+ * (занятая очередь, чужой код в команде запуска, несовпадение identity) возвращается прежняя.
  */
-export async function installStand(manifest, { check = false } = {}) {
+export async function installStand(manifest, { check = false, system = {} } = {}) {
   const m = checkManifest(manifest);
+  const run = {
+    systemctl: system.systemctl ?? systemctl,
+    serviceActive: system.serviceActive ?? serviceActive,
+    waitHealth: system.waitHealth ?? waitHealth,
+  };
   const report = {
     сообщение: check ? 'Проверка установки стенда' : 'Установка стенда',
     режим: check ? 'check' : 'install',
@@ -489,106 +713,171 @@ export async function installStand(manifest, { check = false } = {}) {
   for (const item of history)
     for (const missing of item.отсутствуют)
       report.предупреждения.push(`Исторический результат недоступен: ${missing.путь} (задание ${missing.задание})`);
-  if (m.service) {
-    const service = m.service;
-    const socket = service.socket ?? path.join(service.root, 'worker.sock');
-    const unit = unitText(m, release.directory, release.identity, { recover: await exists(service.root) });
-    const previous = await fs.readFile(service.unitPath, 'utf8').catch(() => null);
-    const unitState = {
-      unit: service.unitPath,
-      совпадает: previous === unit.text,
-      активна: await serviceActive(service.name),
-    };
-    if (check) {
-      report.служба = { ...unitState, имя: service.name, socket };
-    } else {
-      const busy = queues.filter((queue) => queue.занята === true);
-      if (busy.length)
-        throw new Error(`Переключение запрещено: занята очередь ${busy.map((queue) => queue.id).join(', ')}`);
-      await writeAtomic(service.unitPath, unit.text);
-      if (!service.activate) {
-        report.служба = { ...unitState, имя: service.name, socket, записана: true, переключена: false };
-      } else {
-        await systemctl(['daemon-reload']);
-        try {
-          if (service.activate === 'enable') await systemctl(['enable', '--now', service.name]);
-          else await systemctl([(await serviceActive(service.name)) ? 'restart' : 'start', service.name]);
-          const health = await waitHealth(socket, {
-            identity: release.identity,
-            timeoutSeconds: service.healthTimeoutSeconds,
-          });
-          report.служба = {
-            ...unitState,
-            имя: service.name,
-            socket,
-            записана: true,
-            переключена: true,
-            здоровье: { ready: health.ready, identity: health.identity },
-          };
-        } catch (error) {
-          if (previous === null) await fs.rm(service.unitPath, { force: true });
-          else await writeAtomic(service.unitPath, previous);
-          await systemctl(['daemon-reload']).catch(() => {});
-          await systemctl([(await serviceActive(service.name)) ? 'restart' : 'start', service.name]).catch(() => {});
-          throw new Error(`Служба не поднялась: ${error.message}; прежний unit возвращён`);
-        }
-      }
-    }
-    // После переключения состояние очередей перечитывается: worker уже отвечает по своему socket.
-    if (!check) {
-      const refreshed = [];
-      for (const queue of m.queues) refreshed.push(await queueStatus(queue));
-      if (refreshed.length) report.очереди = refreshed;
-    }
+
+  const releaseDirectory = release.directory;
+  const cliPath = m.service ? path.join(releaseDirectory, m.service.cli) : null;
+  const profileValues = m.profile ? { ...m.profile.values } : null;
+  if (profileValues) {
+    if (m.profile.runnerRoot) profileValues.runnerRoot = releaseDirectory;
+    if (m.profile.identity) profileValues.identity = release.identity;
   }
-  if (m.profile) {
-    const values = { ...m.profile.values };
-    if (m.profile.runnerRoot) values.runnerRoot = release.directory;
-    if (m.profile.identity) values.identity = release.identity;
-    if (check) {
+  const targetValues = m.target ? { ...m.target.values } : null;
+  const unit = m.service
+    ? {
+        path: m.service.unitPath,
+        previous: await fs.readFile(m.service.unitPath, 'utf8').catch(() => null),
+        text: unitText(m, releaseDirectory, release.identity, { recover: await exists(m.service.root) }).text,
+      }
+    : null;
+  const dropIns = m.service ? await planDropIns(m, releaseDirectory, cliPath) : [];
+
+  if (check) {
+    if (m.service) {
+      const effective = await effectiveExecStart(m.service.unitPath);
+      const points = effective.argv.includes(cliPath);
+      report.служба = {
+        unit: m.service.unitPath,
+        имя: m.service.name,
+        socket: m.service.socket ?? path.join(m.service.root, 'worker.sock'),
+        совпадает: unit.previous === unit.text,
+        активна: await run.serviceActive(m.service.name),
+        команда: effective.argv,
+        указываетНаВыпуск: points,
+      };
+      if (effective.argv.length && !points)
+        report.проблемы.push(
+          `Эффективная команда запуска не указывает на выпуск ${releaseDirectory}: ${effective.argv.join(' ')}`,
+        );
+    }
+    if (dropIns.length)
+      report.dropIns = dropIns.map((item) => ({
+        путь: item.path,
+        есть: item.есть,
+        совпадает: item.совпадает,
+        изменится: item.изменится,
+      }));
+    if (m.profile) {
       const current = await readJSON(m.profile.path);
       report.профиль = {
         путь: m.profile.path,
         есть: Boolean(current),
-        совпадает: JSON.stringify(current) === JSON.stringify(values),
+        совпадает: JSON.stringify(current) === JSON.stringify(profileValues),
         runnerRoot: current?.runnerRoot ?? null,
         identity: current?.identity ?? null,
       };
       if (!current) report.проблемы.push(`Профиль не записан: ${m.profile.path}`);
       else if (current.runnerRoot && !(await exists(current.runnerRoot)))
         report.проблемы.push(`Профиль ссылается на отсутствующий каталог выпуска: ${current.runnerRoot}`);
-    } else {
-      await writeAtomic(m.profile.path, JSON.stringify(values, null, 2) + '\n');
-      report.профиль = {
-        путь: m.profile.path,
-        есть: true,
-        совпадает: true,
-        записан: true,
-        runnerRoot: values.runnerRoot ?? null,
-        identity: values.identity ?? null,
-      };
     }
-  }
-  if (m.target) {
-    const values = { ...m.target.values };
-    if (check) {
+    if (m.target) {
       const current = await readJSON(m.target.path);
       report.target = {
         путь: m.target.path,
         есть: Boolean(current),
-        совпадает: JSON.stringify(current) === JSON.stringify(values),
+        совпадает: JSON.stringify(current) === JSON.stringify(targetValues),
       };
       if (!current) report.проблемы.push(`Sender target не записан: ${m.target.path}`);
-    } else {
-      await writeAtomic(m.target.path, JSON.stringify(values, null, 2) + '\n');
-      report.target = { путь: m.target.path, есть: true, совпадает: true, записан: true };
     }
-  }
-  if (check) {
     const busy = queues.filter((queue) => queue.занята === true);
     if (busy.length) report.проблемы.push(`Очередь занята: ${busy.map((queue) => queue.id).join(', ')}`);
     for (const queue of queues)
       if (queue.занята === null) report.предупреждения.push(`Очередь ${queue.id} не отвечает: ${queue.ошибка}`);
+    return report;
+  }
+
+  // Переключение запрещено, пока очередь занята: проверка до любой записи.
+  const busy = queues.filter((queue) => queue.занята === true);
+  if (m.service && busy.length)
+    throw new Error(`Переключение запрещено: занята очередь ${busy.map((queue) => queue.id).join(', ')}`);
+
+  const backup = new Map();
+  const remember = async (file) => {
+    if (!backup.has(file)) backup.set(file, await backupFile(file));
+  };
+  if (m.service) {
+    await remember(m.service.unitPath);
+    for (const item of dropIns) await remember(item.path);
+  }
+  if (m.profile) await remember(m.profile.path);
+  if (m.target) await remember(m.target.path);
+  let switched = false;
+  const rollback = async (reason) => {
+    await restoreFiles(backup);
+    if (m.service && switched) {
+      await run.systemctl(['daemon-reload']).catch(() => {});
+      const active = await run.serviceActive(m.service.name);
+      await run.systemctl([active ? 'restart' : 'start', m.service.name]).catch(() => {});
+    }
+    throw new Error(reason);
+  };
+
+  if (m.profile) {
+    await writeAtomic(m.profile.path, JSON.stringify(profileValues, null, 2) + '\n');
+    report.профиль = {
+      путь: m.profile.path,
+      есть: true,
+      совпадает: true,
+      записан: true,
+      runnerRoot: profileValues.runnerRoot ?? null,
+      identity: profileValues.identity ?? null,
+    };
+  }
+  if (m.target) {
+    await writeAtomic(m.target.path, JSON.stringify(targetValues, null, 2) + '\n');
+    report.target = { путь: m.target.path, есть: true, совпадает: true, записан: true };
+  }
+  if (m.service) {
+    await writeAtomic(m.service.unitPath, unit.text);
+    for (const item of dropIns) if (item.text !== null) await writeAtomic(item.path, item.text);
+    report.dropIns = dropIns.map((item) => ({
+      путь: item.path,
+      есть: item.есть,
+      совпадает: item.совпадает,
+      записан: item.text !== null,
+    }));
+    const effective = await effectiveExecStart(m.service.unitPath);
+    const points = effective.argv.includes(cliPath);
+    const serviceReport = {
+      unit: m.service.unitPath,
+      имя: m.service.name,
+      socket: m.service.socket ?? path.join(m.service.root, 'worker.sock'),
+      совпадает: unit.previous === unit.text,
+      активна: await run.serviceActive(m.service.name),
+      команда: effective.argv,
+      указываетНаВыпуск: points,
+      записана: true,
+    };
+    // Команда запуска — итог unit и всех drop-in'ов: чужой drop-in иначе оставил бы старый код.
+    if (!points)
+      await rollback(
+        `Эффективная команда запуска не указывает на новый выпуск: ${effective.argv.join(' ') || '—'}; прежняя настройка возвращена`,
+      );
+    report.служба = serviceReport;
+    if (!m.service.activate) {
+      report.служба = { ...serviceReport, переключена: false };
+    } else {
+      await run.systemctl(['daemon-reload']);
+      try {
+        switched = true;
+        if (m.service.activate === 'enable') await run.systemctl(['enable', '--now', m.service.name]);
+        else await run.systemctl([(await run.serviceActive(m.service.name)) ? 'restart' : 'start', m.service.name]);
+        const health = await run.waitHealth(m.service.socket ?? path.join(m.service.root, 'worker.sock'), {
+          identity: release.identity,
+          timeoutSeconds: m.service.healthTimeoutSeconds,
+        });
+        report.служба = {
+          ...serviceReport,
+          переключена: true,
+          здоровье: { ready: health.ready, identity: health.identity },
+        };
+      } catch (error) {
+        await rollback(`Служба не поднялась: ${error.message}; прежняя настройка возвращена`);
+      }
+    }
+    // После переключения состояние очередей перечитывается: worker уже отвечает по своему socket.
+    const refreshed = [];
+    for (const queue of m.queues) refreshed.push(await queueStatus(queue));
+    if (refreshed.length) report.очереди = refreshed;
   }
   return report;
 }
