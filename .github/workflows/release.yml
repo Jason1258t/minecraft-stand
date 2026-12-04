@@ -48,6 +48,6 @@ jobs:
           gh release create "$TAG" \
             --verify-tag \
             --target "$GITHUB_SHA" \
-            --title "$TAG — мост отправителя и установка worker одной командой" \
+            --title "$TAG — Minecraft Stand" \
             --notes-file release-notes.md \
             dist-a/minecraft-stand-"$TAG".tar.gz identity.json SHA256SUMS
