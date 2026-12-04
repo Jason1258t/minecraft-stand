@@ -1,9 +1,14 @@
 /** Общий процесс client/server: ограниченный журнал, отмена и завершение всей группы. */
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { StringDecoder } from 'node:string_decoder';
 import { recordProcess } from './process-identity.mjs';
+
+const execFileAsync = promisify(execFile);
+/** Имя файла дампа потоков в каталоге результата шага. */
+export const THREAD_DUMP = 'thread-dump.txt';
 
 export async function runProcess({
   executable,
@@ -76,12 +81,46 @@ export async function runProcess({
       /* Группа уже завершена. */
     }
   };
+  /**
+   * Дамп потоков JVM перед остановкой: после SIGTERM зависшая фаза уже неатрибутируема.
+   * Снимается jcmd из того же JDK; недоступность jcmd — не причина отмены.
+   */
+  let dumpWait = Promise.resolve();
+  const dumpThreads = async () => {
+    const file = path.join(output, THREAD_DUMP);
+    const pid = child?.pid;
+    const header = `# Дамп потоков JVM: ${new Date().toISOString()}\n# pid: ${pid ?? 'нет'}\n`;
+    const jcmd = /^(java|javaw)$/.test(path.basename(executable)) ? path.join(path.dirname(executable), 'jcmd') : null;
+    if (!jcmd || !Number.isSafeInteger(pid)) {
+      await fs.promises.writeFile(file, `${header}# Дамп потоков недоступен: нет jcmd или pid\n`).catch(() => {});
+      return;
+    }
+    try {
+      const { stdout, stderr } = await execFileAsync(jcmd, [String(pid), 'Thread.print'], {
+        timeout: 10_000,
+        maxBuffer: 32 * 1024 * 1024,
+      });
+      await fs.promises.writeFile(file, `${header}${stdout}${stderr}`);
+    } catch (error) {
+      await fs.promises
+        .writeFile(
+          file,
+          `${header}# Дамп потоков не снят: ${error.message}\n${error.stdout ?? ''}${error.stderr ?? ''}`,
+        )
+        .catch(() => {});
+    }
+  };
   const stop = () => {
     if (stopped || closed) return;
     stopped = true;
-    if (scenario.stopCommand && child.stdin.writable) child.stdin.write(`${scenario.stopCommand}\n`);
-    else kill('SIGTERM');
-    later(() => kill('SIGKILL'), (scenario.stopGraceSeconds ?? 5) * 1000);
+    // Отмена и таймаут: сначала дамп потоков, потом остановка группы.
+    dumpWait = aborted ? dumpThreads() : Promise.resolve();
+    void dumpWait.then(() => {
+      if (closed) return;
+      if (scenario.stopCommand && child.stdin.writable) child.stdin.write(`${scenario.stopCommand}\n`);
+      else kill('SIGTERM');
+      later(() => kill('SIGKILL'), (scenario.stopGraceSeconds ?? 5) * 1000);
+    });
   };
   try {
     if (!Number.isSafeInteger(child.pid)) throw new Error('Не удалось создать процесс');
@@ -164,11 +203,13 @@ export async function runProcess({
     child.on('error', (error) => {
       failure = error.message;
     });
-    child.on('close', (code, sig) => {
+    child.on('close', async (code, sig) => {
       closed = true;
       hookAbort.abort(new DOMException('Процесс завершился', 'AbortError'));
       for (const timer of timers) clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
+      // Дамп потоков должен быть дописан до закрытия шага.
+      await dumpWait;
       // Лидер мог оставить дочерний Xvfb/Java: среда не должна пережить шаг.
       kill('SIGKILL');
       fs.closeSync(out);
@@ -197,6 +238,8 @@ export async function runProcess({
             : []),
         ],
         error: failure,
+        // Дамп потоков снимается при отмене и таймауте: без него зависшая фаза не видна.
+        diagnostics: { threadDump: aborted ? THREAD_DUMP : null },
       });
     });
   });

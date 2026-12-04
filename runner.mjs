@@ -136,6 +136,7 @@ export async function runJob(ref, { store, outputRoot, workRoot, worker, signal,
       };
       let activeSignal = overall;
       let processTiming = null;
+      let diagnostics = null;
       let outcome = null,
         checks = [],
         stepError = null;
@@ -187,6 +188,7 @@ export async function runJob(ref, { store, outputRoot, workRoot, worker, signal,
         });
         outcome = backendResult.process;
         processTiming = backendResult.timing ?? null;
+        diagnostics = backendResult.diagnostics ?? null;
         stepError = backendResult.error ?? null;
         await event('check', { step: step.id });
         const adapterChecks = [];
@@ -258,6 +260,8 @@ export async function runJob(ref, { store, outputRoot, workRoot, worker, signal,
         error: stepError,
       });
       if (processTiming) result.timing = processTiming;
+      // Диагностика шага (дамп потоков) — часть результата: по ней видно, где процесс стоял.
+      if (diagnostics) result.diagnostics = diagnostics;
       results.push({ step: step.id, result, outputs });
       await saveJSON(path.join(resultDir, 'result.json'), result);
       await fs.rm(stepRoot, { recursive: true, force: true });

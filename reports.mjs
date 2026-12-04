@@ -53,6 +53,8 @@ create index if not exists reports_job on reports(job_id);
 
 /** Файлы результата задания, которые попадают в отчёт: диагностика, кадры и снимки, без миров */
 const STEP_ARTIFACTS = ['logs', 'frames', 'screenshots', 'crashes'];
+/** Файлы шага в корне каталога результата: консоль процесса, дамп потоков и pid. */
+const STEP_FILES = ['stdout.log', 'stderr.log', 'thread-dump.txt', 'process.json'];
 
 const out = (row) => ({
   id: row.id,
@@ -223,6 +225,15 @@ export async function collectReportFiles({ output, declaration, store, signal } 
     }
     for (const step of steps.sort()) {
       add(`${step}/result.json`, path.join(output, step, 'result.json'));
+      // Консоль процесса и дамп потоков: без них зависшая фаза неатрибутируема.
+      for (const file of STEP_FILES) {
+        const source = path.join(output, step, file);
+        const exists = await fsp.stat(source).then(
+          (stat) => stat.isFile(),
+          () => false,
+        );
+        if (exists) files.push({ name: `${step}/${file}`, source });
+      }
       for (const artifact of STEP_ARTIFACTS) {
         const base = path.join(output, step, artifact);
         const walk = async (prefix = '') => {
