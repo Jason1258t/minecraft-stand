@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { applyKubejsWebServer } from './kubejs-web.mjs';
 
 const exec = promisify(execFile);
 const sources = fileURLToPath(new URL('./tfc/', import.meta.url));
@@ -19,7 +20,7 @@ const SODIUM = 'sodium-neoforge-0.8.13-beta.1+mc1.21.1.jar';
 export const tfcClient = {
   validate(step, options) {
     if (step.kind !== 'client') throw new Error('tfc-client: только клиентский шаг');
-    for (const key of ['menu', 'world'])
+    for (const key of ['menu', 'world', 'webServer'])
       if (options[key] !== undefined && typeof options[key] !== 'boolean')
         throw new Error(`tfc-client.${key}: логическое значение`);
   },
@@ -29,6 +30,8 @@ export const tfcClient = {
     const jars = await fs.readdir(path.join(game, 'mods'));
     const removed = jars.includes(OPTICORE) && jars.includes(SODIUM) ? [OPTICORE] : [];
     for (const jar of removed) await fs.unlink(path.join(game, 'mods', jar));
+    // Веб-сервер KubeJS на стенде не нужен: в покое он занимает ядро busy-spin'ом.
+    const webServer = await applyKubejsWebServer(game, { enabled: options.webServer === true });
     const dir = path.join(output, 'registrate-guard');
     const classes = path.join(dir, 'classes');
     await fs.mkdir(classes, { recursive: true });
@@ -58,25 +61,38 @@ export const tfcClient = {
         .digest('hex');
     await fs.writeFile(
       path.join(dir, 'guard.json'),
-      JSON.stringify({ hashes, removed, menu: options.menu ?? true, world: options.world ?? false }, null, 2) + '\n',
+      JSON.stringify(
+        { hashes, removed, menu: options.menu ?? true, world: options.world ?? false, webServer },
+        null,
+        2,
+      ) + '\n',
     );
-    state.tfcClient = { jar, probe };
+    state.tfcClient = { jar, probe, webServer };
   },
   launchArgs({ state }) {
     return [...exportsArgs, `-javaagent:${state.tfcClient.jar}=${state.tfcClient.probe}`];
   },
-  async afterRun({ output }, options) {
+  async afterRun({ output, state }, options) {
     const stdout = await fs.readFile(path.join(output, 'stdout.log'), 'utf8');
     const stderr = await fs.readFile(path.join(output, 'stderr.log'), 'utf8');
     const text = stdout + '\n' + stderr;
     const frames = [...stdout.matchAll(/TFC MENU (FRAME|BLOCKED) (\d+)/g)].slice(-2);
     const worldFrames = [...stdout.matchAll(/TFC WORLD (FRAME|BLOCKED) (\d+)/g)].slice(-2);
+    const webServer = state?.tfcClient?.webServer ?? null;
     return [
       { name: 'Защита Registrate применена', status: text.includes(APPLIED) ? 'passed' : 'failed' },
       {
         name: 'Ошибки защиты и наблюдателя меню отсутствуют',
         status: /TFC (?:REGISTRATE GUARD|MENU PROBE) FAIL/.test(text) ? 'failed' : 'passed',
       },
+      ...(options.webServer === true
+        ? []
+        : [
+            {
+              name: 'Веб-сервер KubeJS выключен',
+              status: webServer?.enabled === false ? 'passed' : 'failed',
+            },
+          ]),
       ...(options.world
         ? [
             {
