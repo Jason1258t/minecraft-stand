@@ -64,7 +64,8 @@ node /opt/minecraft-stand/0.10.0/cli.mjs install /etc/minecraft-stand/install.js
     "unitPath": "/home/user/.config/systemd/user/minecraft-stand.service",
     "description": "Minecraft Stand",
     "env": { "JAVA_HOME": "/home/user/.local/opt/tfc-stand/java" },
-    "activate": "restart"
+    "activate": "restart",
+    "dropIns": [{ "path": "/home/user/.config/systemd/user/minecraft-stand.service.d/network.conf" }]
   },
   "distributions": [{ "id": "java21", "path": "/home/user/.local/opt/tfc-stand/java" }],
   "store": "/home/user/tfc-stand/queue/store",
@@ -97,12 +98,52 @@ node /opt/minecraft-stand/0.10.0/cli.mjs install /etc/minecraft-stand/install.js
 - `queues` описывают очереди, которые должны быть свободны перед переключением: `socket` — состояние из control API worker,
   `files` — состояния заданий и `current.json` в каталоге очереди.
 - `service.activate`: `"restart"` — перезапустить службу на новом выпуске, `"enable"` — включить и запустить, отсутствует —
-  только записать unit. Переключение отказывает, если занята любая объявленная очередь; если worker не поднялся, прежний
-  unit возвращается.
+  только записать unit. Переключение отказывает, если занята любая объявленная очередь; если worker не поднялся, прежние
+  unit, drop-in, профиль и target возвращаются.
+- `service.cli` — имя файла запуска внутри каталога выпуска (по умолчанию `cli.mjs`).
 - `profile` и `target` пишутся атомарно (временный файл и переименование). В профиль подставляются `runnerRoot` и
   `identity` установленного выпуска — профиль не может указывать на другой код.
 - `install --check` ничего не пишет и сообщает о проблемах: занятые очереди, незаписанный профиль, недоступные пути
-  исторических результатов.
+  исторических результатов, команда запуска, указывающая на другой выпуск.
+
+### Drop-in'ы systemd
+
+Drop-in в каталоге `<unit>.d/` перекрывает `ExecStart` unit-файла: пока он там лежит, служба запускает не тот код, который
+записан в unit. Установка учитывает объявленные в манифесте drop-in'ы (`service.dropIns`):
+
+- Без `command` меняется только каталог выпуска в готовом файле: путь `<installRoot>/<версия>-<8 hex>` заменяется на
+  каталог нового выпуска. Обёртка, путь к доказательствам, переменные окружения и любые другие строки остаются как есть —
+  сетевая изоляция сохраняется при обновлении.
+- С `command` ядро само пишет `ExecStart=` и `ExecStart=<команда>` в файл, сохраняя остальные строки. В команде
+  `{cli}` — путь к `cli.mjs` установленного выпуска:
+
+  ```json
+  {
+    "path": "/home/user/.config/systemd/user/minecraft-stand.service.d/network.conf",
+    "command": [
+      "/usr/bin/node",
+      "/home/user/.local/lib/tfc-stand-netns/stand-netns.mjs",
+      "worker",
+      "--proof",
+      "/home/user/tfc-stand/proof/netns-proof.txt",
+      "--",
+      "/usr/bin/node",
+      "{cli}",
+      "serve",
+      "--root",
+      "/home/user/tfc-stand/queue"
+    ]
+  }
+  ```
+
+- Эффективная команда запуска — это unit и **все** drop-in'ы из каталога `<unit>.d/` по правилам systemd (пустое
+  `ExecStart=` сбрасывает прежний список). Установка сверяет её с новым выпуском и отказывается переключать службу, если
+  запускается другой код: чужой drop-in, о котором манифест не знает, — тоже причина отказа.
+- Прежнее содержимое unit, drop-in, профиля и target сохраняется и возвращается при неудачном переключении: занятая
+  очередь, чужой код в команде запуска, несовпадение identity или неготовый worker.
+
+Для автономных проверок ядро принимает необязательный параметр `system` — подмена `systemctl`, проверки активности службы
+и ожидания готовности worker. Обычная установка от него не зависит.
 
 ### Границы
 
@@ -214,8 +255,6 @@ node cli.mjs bridge check --target ./target.json
 - Пересозданный socket worker мост переживает сам: адрес worker он читает при каждом обращении.
 
 ## Однократная регистрация дистрибутивов
-
-
 
 Большие деревья (JDK, установленный загрузчик, клиент и ассеты) регистрируются в хранилище worker один раз:
 
