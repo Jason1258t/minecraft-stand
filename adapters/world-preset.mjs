@@ -7,7 +7,7 @@ import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { inflateRawSync } from 'node:zlib';
+import { gzipSync, inflateRawSync } from 'node:zlib';
 import { relativeFile } from '../files.mjs';
 import { CLIENT_WORLD } from '../minecraft-backends.mjs';
 
@@ -214,7 +214,8 @@ export const worldPreset = {
     };
     const dir = path.join(game, 'saves', world);
     await fs.mkdir(dir, { recursive: true });
-    await fs.writeFile(path.join(dir, 'level.dat'), nbtFile({ Data: tag.comp(data) }));
+    // LevelStorageSource читает level.dat через NbtIo.readCompressed: несжатый NBT открывает экран восстановления.
+    await fs.writeFile(path.join(dir, 'level.dat'), gzipSync(nbtFile({ Data: tag.comp(data) })));
     state.worldPreset = { world, preset: preset.id };
   },
 };
