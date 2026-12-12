@@ -14,6 +14,20 @@ const strings = (values, label) => {
   if (!Array.isArray(values) || values.some((v) => typeof v !== 'string' || !v))
     invalid(`${label}: нужен массив строк`);
 };
+/** Переменные окружения шага: имя как в POSIX, значение — строка без управляющих символов. */
+const ENV_NAME = /^[A-Z_][A-Z0-9_]*$/;
+const ENV_MAX = 64;
+function checkEnv(values, label) {
+  if (values === undefined) return;
+  if (!values || typeof values !== 'object' || Array.isArray(values)) invalid(`${label}: нужен объект`);
+  const entries = Object.entries(values);
+  if (entries.length > ENV_MAX) invalid(`${label}: до ${ENV_MAX} переменных`);
+  for (const [key, value] of entries) {
+    if (!ENV_NAME.test(key)) invalid(`${label}: недопустимое имя ${key}`);
+    if (typeof value !== 'string' || value.length > 8192 || /[\r\n\0]/.test(value))
+      invalid(`${label}.${key}: строка без перевода строки, до 8192 символов`);
+  }
+}
 export function checkJob(job) {
   if (job?.schemaVersion !== SCHEMA_VERSION) invalid('неподдерживаемая версия');
   id(job.id, 'id');
@@ -48,6 +62,8 @@ export function checkJob(job) {
     if (step.world?.input) checkRef(step.world.input, 'world.input');
     if (step.world?.fromStep && step.world?.input) invalid(`шаг ${step.id}: два источника мира`);
     if (step.scenario) checkRef(step.scenario, 'scenario');
+    // Окружение шага доходит до процесса игры поверх базового окружения; профиль графики worker — поверх него.
+    checkEnv(step.env, `шаг ${step.id}: env`);
     // Адаптеры шага объявляются именем и параметрами; сам их набор проверяет установленный runner.
     if (step.adapters !== undefined) {
       if (!Array.isArray(step.adapters)) invalid(`шаг ${step.id}: adapters — массив`);
