@@ -99,6 +99,28 @@ const baseEnv = (context) => ({
   PATH: path.join(context.java, 'bin'),
   LANG: 'C.UTF-8',
 });
+/**
+ * Окружение шага (`env` декларации) и добавки адаптеров (`state.env`, например файл кандидата tfc-client).
+ * Объявление шага сильнее адаптера: расхождение проверяет сам адаптер, а порядок здесь фиксирован.
+ */
+const ENV_NAME = /^[A-Z_][A-Z0-9_]*$/;
+export function stepEnvironment(context) {
+  const values = {};
+  for (const [source, map] of [
+    ['адаптера', context.state?.env],
+    ['шага', context.step.env],
+  ]) {
+    if (map === undefined || map === null) continue;
+    if (!map || typeof map !== 'object' || Array.isArray(map)) invalid(`Окружение ${source}: нужен объект`);
+    for (const [key, value] of Object.entries(map)) {
+      if (!ENV_NAME.test(key)) invalid(`Окружение ${source}: недопустимое имя ${key}`);
+      if (typeof value !== 'string' || /[\r\n\0]/.test(value))
+        invalid(`Окружение ${source}.${key}: нужна строка без перевода строки`);
+      values[key] = value;
+    }
+  }
+  return values;
+}
 async function freePort() {
   return new Promise((resolve, reject) => {
     const server = net.createServer();
@@ -160,7 +182,7 @@ export const minecraftServerBackend = {
         ...context.step.launch.args.map((a) => a.replaceAll('${game}', context.game)),
       ],
       cwd: context.game,
-      env: baseEnv(context),
+      env: { ...baseEnv(context), ...stepEnvironment(context) },
       signal: context.signal,
       output: context.output,
       // Сервер останавливается собственной командой и сохраняет мир сам.
@@ -235,7 +257,7 @@ export const minecraftClientBackend = {
     const hostEnv = context.worker.display.env ?? {};
     if (Object.entries(hostEnv).some(([k, v]) => !/^[A-Z_][A-Z0-9_]*$/.test(k) || typeof v !== 'string'))
       throw new Error('worker.display.env: переменные A-Z_ со строковыми значениями');
-    const env = { ...baseEnv(context), ...hostEnv, ...state.display.env };
+    const env = { ...baseEnv(context), ...stepEnvironment(context), ...hostEnv, ...state.display.env };
     const frames = [];
     const framesDir = path.join(context.game, '.stand-frames');
     await fs.mkdir(framesDir, { recursive: true });
