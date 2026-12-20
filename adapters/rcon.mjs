@@ -98,6 +98,33 @@ async function freePort() {
   });
 }
 
+/** Готовность Minecraft (Done) предшествует запуску слушателя RCON. Ждём только TCP до первой команды. */
+async function waitForRcon(port, signal, exited) {
+  const deadline = Date.now() + 30_000;
+  for (;;) {
+    signal?.throwIfAborted();
+    if (exited?.()) throw new Error('Сервер завершился до готовности RCON');
+    try {
+      await new Promise((resolve, reject) => {
+        const socket = net.connect({ port, host: '127.0.0.1' });
+        const finish = (error) => {
+          socket.destroy();
+          if (error) reject(error);
+          else resolve();
+        };
+        socket.setTimeout(1000, () => finish(new Error('Таймаут подключения RCON')));
+        socket.once('connect', () => finish());
+        socket.once('error', finish);
+      });
+      return;
+    } catch (error) {
+      if (error.code !== 'ECONNREFUSED') throw error;
+      if (Date.now() >= deadline) throw new Error('RCON не открыл порт за 30 с после готовности сервера');
+      await delay(100, undefined, { signal });
+    }
+  }
+}
+
 async function readKeyValue(file, separator) {
   const text = await fs.readFile(file, 'utf8').catch((error) => {
     if (error.code === 'ENOENT') return '';
@@ -164,6 +191,7 @@ export const rcon = {
     state.rcon.log = [];
     await fs.mkdir(output, { recursive: true });
     const scenario = scenarioWanted(state.rcon.commands, options) ? createScenario(state.rcon.commands, options) : null;
+    let connected = false;
     for (const original of state.rcon.commands) {
       signal?.throwIfAborted();
       if (scenario?.report().stopped) break;
@@ -182,6 +210,10 @@ export const rcon = {
       let reply;
       let transportError = null;
       try {
+        if (!connected) {
+          await waitForRcon(state.rcon.port, signal, context.exited);
+          connected = true;
+        }
         const response = await rconCommand({
           port: state.rcon.port,
           password: state.rcon.password,
