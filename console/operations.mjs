@@ -319,7 +319,7 @@ export function operations(config) {
         403,
       );
     }
-    await jobClosure(spec, store);
+    await jobClosure(spec, store, { remoteWorld: true });
     return { name: profile.name, ref, ...inputs(spec) };
   }
   async function mutate(command, actor, key, owns) {

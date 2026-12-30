@@ -273,7 +273,7 @@ export async function serveBridge({
     if (declaration.runner.sha256 !== health.identity.sha256 || declaration.runner.version !== health.identity.version)
       fail(409, 'Нужна другая установленная версия runner');
     // Полноту входов проверяет мост: в CAS worker должны лежать все байты задания.
-    await jobClosure(declaration, store);
+    await jobClosure(declaration, store, { remoteWorld: !!health.pool });
     const owner = await readOwner(peer);
     const open = Object.values(owner.jobs).filter((entry) => !TERMINAL.has(entry.state)).length;
     if (open >= maxOpenJobs && !Object.values(owner.jobs).some((entry) => entry.key === key))

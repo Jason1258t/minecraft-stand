@@ -48,8 +48,16 @@ export function reason(slot, need) {
     return 'Нет данных о лимитах';
   if (slot.cpu >= slot.maxCPU) return 'Нагрузка CPU';
   if (slot.freeDiskMiB < slot.diskReserveMiB) return 'Мало места';
-  if (slot.freeMiB < slot.reserveMiB + slot.limitMiB) return 'Резерв памяти';
+  if (
+    slot.nodeId === 'windows' &&
+    (!positive(slot.vmPeakMiB) || slot.vmPeakMiB < slot.limitMiB + 1024 || slot.reserveMiB < 8192)
+  )
+    return 'Нет бюджета виртуальной машины';
+  if (slot.freeMiB < slot.reserveMiB + (slot.nodeId === 'windows' ? slot.vmPeakMiB : slot.limitMiB))
+    return 'Резерв памяти';
   if (!need) return null;
+  if (need.owner && (need.owner.nodeId !== slot.nodeId || need.owner.slotId !== slot.slotId))
+    return 'Мир закреплён за другим слотом';
   if (!need.headless) return 'Нужен изолированный серверный профиль';
   if ((need.platform && need.platform !== slot.platform) || (need.arch && need.arch !== slot.arch))
     return 'Другая платформа';
@@ -59,6 +67,28 @@ export function reason(slot, need) {
   if (need.capabilities.some((c) => !slot.capabilities.includes(c))) return 'Нет возможности';
   if (!slot.refs.includes(need.ref)) return 'Декларация не разрешена';
   return null;
+}
+// Между заданиями переносить авторитетный мир через отправителя нельзя.
+export function worldOwner(declaration, jobs, peer) {
+  let owner = null;
+  for (const { world } of declaration.steps) {
+    if (!world?.input && !world?.fromJob) continue;
+    const parent = jobs.get(world.fromJob);
+    if (
+      !parent?.binding ||
+      (parent.peer ?? null) !== (peer ?? null) ||
+      parent.state !== 'done' ||
+      parent.verdict !== 'passed' ||
+      !world.input ||
+      !parent.worlds?.some((w) => w.step === world.sourceStep && w.sha256 === world.input.sha256)
+    )
+      throw new Error('Нет подтверждения исходного мира на слоте');
+    const { nodeId, slotId } = parent.binding;
+    if (owner && (owner.slotId !== slotId || owner.nodeId !== nodeId))
+      throw new Error('Миры принадлежат разным слотам');
+    owner = { nodeId, slotId };
+  }
+  return owner;
 }
 function cpuTimes() {
   let total = 0,
@@ -86,7 +116,22 @@ async function available() {
   const pages = Number(stdout.match(/Pages free:\s+(\d+)/)?.[1]) + Number(stdout.match(/Pages inactive:\s+(\d+)/)?.[1]);
   return Math.floor((pages * Number(stdout.match(/page size of (\d+)/)?.[1])) / MiB);
 }
-export async function makeSlot(root, worker) {
+export function windowsRefs(cfg, jobs, slotId, identity) {
+  const confirmed = jobs.get(cfg.confirmedJob);
+  if (!cfg.confirmedJob) return [cfg.canaryRef];
+  if (
+    !confirmed ||
+    confirmed.binding?.slotId !== slotId ||
+    confirmed.binding?.nodeId !== 'windows' ||
+    confirmed.binding.identity?.sha256 !== identity.sha256 ||
+    confirmed.ref.sha256 !== cfg.canaryRef ||
+    confirmed.state !== 'done' ||
+    confirmed.verdict !== 'passed'
+  )
+    throw new Error('Не подтверждена проверка слота Windows');
+  return cfg.refs;
+}
+export async function makeSlot(root, worker, jobs) {
   const cfg = worker.slot;
   const {
     nodeId,
@@ -114,7 +159,14 @@ export async function makeSlot(root, worker) {
     memoryMiB + 128 > limitMiB ||
     ![profiles, java, refs].every((a) => Array.isArray(a) && a.length && a.every((v) => typeof v === 'string' && v)) ||
     refs.some((v) => !/^[a-f0-9]{64}$/.test(v)) ||
-    (wsl && (!cfg.hostSample || memoryMiB > 6144 || cpuQuota > 400)) ||
+    (wsl &&
+      (!cfg.hostSample ||
+        memoryMiB > 6144 ||
+        cpuQuota > 400 ||
+        reserveMiB < 8192 ||
+        !positive(cfg.vmPeakMiB) ||
+        cfg.vmPeakMiB < limitMiB + 1024 ||
+        !refs.includes(cfg.canaryRef))) ||
     (mac && (profiles.some((p) => p !== 'light') || memoryMiB > 1024 || limitMiB > 1536 || cpuQuota > 100))
   )
     throw new Error('Проверьте ОС, профили и лимиты слота');
@@ -180,7 +232,8 @@ export async function makeSlot(root, worker) {
       capabilities,
       profiles,
       java,
-      refs,
+      refs: wsl ? windowsRefs(cfg, jobs, stored.slotId, worker.identity) : refs,
+      ...(wsl ? { vmPeakMiB: cfg.vmPeakMiB } : {}),
       limitMiB,
       cpuQuota,
       reserveMiB,

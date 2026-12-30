@@ -70,6 +70,7 @@ export function createPool({ nodes, jobs, identity, dispatcher, store, control, 
           'profiles',
           'java',
           'limitMiB',
+          'vmPeakMiB',
           'cpuQuota',
           'reserveMiB',
           'diskReserveMiB',
@@ -82,6 +83,7 @@ export function createPool({ nodes, jobs, identity, dispatcher, store, control, 
         return {
           ...info,
           nodeId: n.nodeId,
+          configured: Boolean(n.target),
           paused: Boolean(control().nodes?.[n.nodeId]),
           current: job?.id ?? null,
           reason: job?.uncertain ? 'Исход неизвестен' : block(n),
@@ -110,7 +112,15 @@ export function createPool({ nodes, jobs, identity, dispatcher, store, control, 
     await serial(async () => {
       if (job.state !== 'running') return;
       const { seq, events, stage, runId, finishedAt, verdict, code, error, signal } = remote;
-      const patch = { uncertain: false, seq, events, stage, runId, waiting: remote.waiting ?? null };
+      const patch = {
+        uncertain: false,
+        seq,
+        events,
+        stage,
+        runId,
+        waiting: remote.waiting ?? null,
+        worlds: remote.worlds ?? [],
+      };
       if (final.has(remote.state))
         Object.assign(patch, { state: remote.state, finishedAt, verdict, code, error, signal });
       if (
@@ -141,7 +151,7 @@ export function createPool({ nodes, jobs, identity, dispatcher, store, control, 
   }
   async function prepare(node, job) {
     const spec = await store.json(job.ref);
-    const closure = [job.ref, ...(await jobClosure(spec, store))];
+    const closure = [job.ref, ...(await jobClosure(spec, store, { remoteWorld: true }))];
     const signal = AbortSignal.any([stopUploads.signal, AbortSignal.timeout(600000)]);
     if (node.target.ssh) {
       for (const ref of closure) {

@@ -5,7 +5,7 @@ import { createServer } from 'node:http';
 import fs from 'node:fs/promises';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
-import { reason, requirements } from '../slot.mjs';
+import { reason, requirements, windowsRefs, worldOwner } from '../slot.mjs';
 import { serveQueue } from '../queue.mjs';
 import { workerRequest } from '../queue-client.mjs';
 import { freezeJob } from '../bundle.mjs';
@@ -122,7 +122,16 @@ test('Общая очередь, параллельные слоты, пауза
         duringUpload = false;
       }
       if (req.url === '/bridge/slot')
-        return send({ ...defaults, nodeId, slotId, identity, refs: [ref.sha256], observedAt: Date.now() });
+        return send({
+          ...defaults,
+          freeMiB: 16000,
+          vmPeakMiB: 6000,
+          nodeId,
+          slotId,
+          identity,
+          refs: [ref.sha256],
+          observedAt: Date.now(),
+        });
       if (req.url.startsWith('/bridge/blobs/'))
         return send({ present: true, size: (await fs.stat(store.file({ sha256: req.url.split('/').pop() }))).size });
       if (req.url === '/bridge/jobs') {
@@ -274,6 +283,21 @@ test(
     );
     const { slotId } = await requestTarget(target, { path: '/slot' });
     const sender = await start('pool', { pool: { nodes: [{ nodeId: 'mac', slotId, target }] } }, {});
+    const snapshot = await requestTarget(sender, { path: '/pool' });
+    assert.deepEqual(
+      snapshot.nodes.map((n) => n.configured),
+      [false, false, true],
+    );
+    const socket = root + '/pool/worker.sock';
+    await assert.rejects(workerRequest(socket, { method: 'POST', path: '/retention', body: { days: 30 } }), /узле/);
+    await assert.rejects(
+      workerRequest(socket, {
+        method: 'POST',
+        path: '/control',
+        body: { action: 'pauseNode', actor: 'admin', nodeId: 'windows', revision: 0 },
+      }),
+      /Неизвестный/,
+    );
     await assert.rejects(requestTarget(sender, { path: '/slot' }));
     await assert.rejects(
       requestTarget(sender, {
@@ -341,4 +365,62 @@ test('Команда SSH принимает только протокол сло
   assert.equal((await call({})).present, false);
   assert.equal((await call({ method: 'PUT', size: bytes.length }, bytes)).sha256, sha256);
   assert.equal((await call({})).size, bytes.length);
+});
+
+test('Продолжение доступно только владельцу мира на исходном физическом слоте', () => {
+  const binding = { nodeId: 'home-server', slotId: randomUUID() };
+  const world = { fromJob: 'parent', sourceStep: 'one', input: { sha256: 'world' } };
+  const spec = { steps: [{ world }] };
+  const jobs = new Map([
+    [
+      'parent',
+      { peer: 'owner', state: 'done', verdict: 'passed', binding, worlds: [{ step: 'one', sha256: 'world' }] },
+    ],
+  ]);
+  const owner = worldOwner(spec, jobs, 'owner');
+  assert.deepEqual(owner, binding);
+  const slot = { ...defaults, ...binding, observedAt: Date.now(), refs: ['allowed'] };
+  const need = { owner, headless: true, memoryMiB: 64, capabilities: [], java: '21', profile: 'light', ref: 'allowed' };
+  assert.equal(reason(slot, need), null);
+  assert.match(reason({ ...slot, slotId: randomUUID() }, need), /Мир/);
+  assert.match(reason({ ...slot, nodeId: 'mac' }, need), /Мир/);
+  assert.throws(() => worldOwner(spec, jobs, 'other'), /мира/);
+  world.input.sha256 = 'foreign';
+  assert.throws(() => worldOwner(spec, jobs, 'owner'), /мира/);
+  delete world.fromJob;
+  assert.throws(() => worldOwner(spec, jobs, 'owner'), /мира/);
+});
+test('Windows оставляет 8 ГиБ после пика VM и до подтверждения выдаёт только пробу', () => {
+  const slot = {
+    ...defaults,
+    nodeId: 'windows',
+    refs: ['smoke', 'full'],
+    limitMiB: 5120,
+    vmPeakMiB: 6656,
+    observedAt: Date.now(),
+    freeMiB: 14848,
+  };
+  assert.equal(reason(slot), null);
+  for (const patch of [{ freeMiB: 14847 }, { reserveMiB: 8191 }, { vmPeakMiB: 5120 }, { vmPeakMiB: null }])
+    assert.ok(reason({ ...slot, ...patch }));
+  const identity = { sha256: 'runner' };
+  const jobs = new Map([
+    [
+      'id',
+      {
+        state: 'done',
+        verdict: 'passed',
+        binding: { nodeId: 'windows', slotId: 'slot', identity },
+        ref: { sha256: 'smoke' },
+      },
+    ],
+  ]);
+  const cfg = { canaryRef: 'smoke', refs: slot.refs };
+  assert.deepEqual(windowsRefs(cfg, jobs, 'slot', identity), ['smoke']);
+  cfg.confirmedJob = 'id';
+  assert.deepEqual(windowsRefs(cfg, jobs, 'slot', identity), slot.refs);
+  assert.throws(() => windowsRefs(cfg, jobs, 'new', identity));
+  assert.throws(() => windowsRefs(cfg, jobs, 'slot', { sha256: 'other' }));
+  jobs.get('id').verdict = 'failed';
+  assert.throws(() => windowsRefs(cfg, jobs, 'slot', identity));
 });

@@ -120,13 +120,15 @@ export async function gameDisplayAction(display, java, input, verify) {
   if (process.platform !== 'linux' || !held?.alive() || !path.isAbsolute(java) || path.basename(java) !== 'java')
     throw new Error('unsupported: нет отдельного дисплея игры');
   const args =
-    input.type === 'frame'
-      ? ['frame']
-      : input.type === 'tap'
-        ? ['tap', input.key, input.ms]
-        : input.type === 'mouse'
-          ? ['mouse', input.button, input.x, input.y]
-          : [];
+    input.type === 'release'
+      ? ['release']
+      : input.type === 'frame'
+        ? ['frame']
+        : input.type === 'tap'
+          ? ['tap', input.key, input.ms]
+          : input.type === 'mouse'
+            ? ['mouse', input.button, input.x, input.y]
+            : [];
   if (
     !args.length ||
     args.some((v) => !['number', 'string'].includes(typeof v) || !/^[a-zA-Z0-9]{1,10}$/.test(String(v)))

@@ -171,7 +171,8 @@ export async function submitTarget(ref, source, target, { key, note = '', by = '
   if (target.kind === 'bridge') {
     const closure = [ref, ...(await jobClosure(job, source, { signal, available: true }))];
     await uploadBridge(target, source, closure, { signal });
-  } else if (target.kind === 'local') await transferJob(ref, source, new ArtifactStore(target.storeRoot), { signal });
+  } else if (target.kind === 'local')
+    await transferJob(ref, source, new ArtifactStore(target.storeRoot), { signal, remoteWorld: !!health.pool });
   else {
     const closure = [ref, ...(await jobClosure(job, source, { signal, available: true }))];
     const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'minecraft-stand-send-'));

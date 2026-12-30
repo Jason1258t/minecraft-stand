@@ -249,13 +249,13 @@ function poolPanel() {
     .map((node, i) => {
       const label = ['home-server', 'Windows', 'Mac'][i];
       const available = node.online && !node.reason;
-      return `<article><div class="row"><h2>${i + 1} · ${label}</h2><small>${node.online ? time(node.observedAt) : 'Нет связи'}</small></div>
-   <strong class="${available ? 'ready' : ''}">${e(node.reason ?? 'Свободен')}</strong>
+      return `<article><div class="row"><h2>${i + 1} · ${label}</h2><small>${node.online ? time(node.observedAt) : node.configured === false ? 'Отключён' : 'Нет связи'}</small></div>
+   <strong class="${available ? 'ready' : ''}">${e(node.configured === false && node.nodeId === 'windows' ? 'Для подключения нужны WSL2, systemd, лимиты и проверка слота' : (node.reason ?? 'Свободен'))}</strong>
    <small>${node.online ? e(`CPU ${node.cpu ?? '—'}% · доступно ${node.freeMiB} МиБ · резерв ${node.reserveMiB} МиБ`) : 'Нет свежих данных о ресурсах'}</small>
    <small>${node.online ? e(`JVM до ${node.memoryMiB} МиБ · CPU до ${node.cpuQuota}% · ${node.profiles.join(', ')}`) : 'Выдача недоступна'}</small>
    ${node.online ? '<small>' + e(node.platform + ' / ' + node.arch + ' · Java ' + node.java.join(', ') + ' · диск ' + Math.floor(node.freeDiskMiB / 1024) + ' ГиБ') + '</small>' : ''}
    <div class="tools">${node.current ? action('session-' + node.current, e(short(node.current)) + ' ' + icon('arrow')) : ''}
-   ${user.role === 'admin' ? action('node-' + node.nodeId, node.paused ? 'Возобновить' : 'Пауза', 'quiet') : ''}</div></article>`;
+   ${node.configured !== false && user.role === 'admin' ? action('node-' + node.nodeId, node.paused ? 'Возобновить' : 'Пауза', 'quiet') : ''}</div></article>`;
     })
     .join('')}</section>`;
 }
@@ -692,6 +692,14 @@ async function click(button) {
       cache.get(selected).files.find((file) => file.id === key.slice(5)),
     );
   if (key === 'retention') {
+    if (snapshot.pool)
+      return show(
+        'Хранение',
+        '<p>План хранения применяется только на самом узле. Уникальные миры и квитанции сохраняются.</p>' +
+          snapshot.pool.nodes
+            .map((n) => details(n.nodeId, n.retentionDays ? n.retentionDays + ' дн.' : 'нет данных'))
+            .join(''),
+      );
     let body =
       '<p>Уникальные миры, исходные результаты и квитанции сохраняются. После сверки SHA одинаковые копии журналов можно объединить.</p>';
     if (control && user.role === 'admin') {
