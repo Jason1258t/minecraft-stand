@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; base-uri 'none'; form-action 'none'"
+    />
+    <title>Minecraft Stand · Прототип</title>
+    <link rel="stylesheet" href="style.css" />
+    <script defer src="snapshot.js"></script>
+    <script defer src="valley.js"></script>
+    <script defer src="console.js"></script>
+  </head>
+  <body>
+    <header>
+      <div class="wrap bar">
+        <a class="brand" href="#overview"
+          ><svg width="32" height="34" viewBox="0 0 32 34" aria-hidden="true">
+            <path fill="#d0dcff" d="M16 0 31 8 16 16 1 8Z" />
+            <path fill="#9dbaff" d="M1 10 15 18V34L1 26Z" />
+            <path fill="#6584d2" d="M17 18 31 10V26L17 34Z" />
+            <path fill="#11192f" d="M9 8 16 4 23 8 16 12Z" /></svg
+          >Minecraft Stand</a
+        >
+        <nav aria-label="Основные экраны"></nav>
+        <button id="about" data-action="about">Прототип <span aria-hidden="true">ⓘ</span></button>
+      </div>
+    </header>
+    <main class="wrap" tabindex="-1"></main>
+    <dialog aria-labelledby="modal-heading">
+      <div class="row">
+        <h2 id="modal-heading"></h2>
+        <button aria-label="Закрыть" data-action="close">×</button>
+      </div>
+      <div id="body"></div>
+    </dialog>
+  </body>
+</html>
