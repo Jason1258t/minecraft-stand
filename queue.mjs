@@ -20,6 +20,7 @@ import { collectReportFiles, openReports } from './reports.mjs';
 import { digest } from './passport.mjs';
 import { installedIdentity } from './identity.mjs';
 import { processIdentity, processAlive, recordProcess } from './process-identity.mjs';
+import { createHistory } from './history.mjs';
 import { workerRequest } from './queue-client.mjs';
 
 export const QUEUE_ID = /^stand-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -693,6 +694,23 @@ export async function serveQueue({
         : path.join(job.output, step, stream === 'latest' ? 'logs/latest.log' : `${stream}.log`);
     return (await readLogFile(file, dir(job.id), tail)) ?? { available: false, lines: [] };
   };
+  let incoming = 0;
+  const lookup = (key) => keys.get(key) ?? null;
+  const history = createHistory({
+    jobs,
+    lookup,
+    identity,
+    worker,
+    busy: () => incoming > 0 || stopping || lastNumber !== jobs.size,
+  });
+  async function receive(request, retryOf) {
+    incoming++;
+    try {
+      return await submit(await bodyJSON(request), retryOf);
+    } finally {
+      incoming--;
+    }
+  }
   const server = http.createServer((request, reply) => {
     void (async () => {
       const url = new URL(request.url, 'http://worker');
@@ -742,9 +760,20 @@ export async function serveQueue({
           }),
         );
       }
+      if (request.method === 'POST' && url.pathname === '/history')
+        return response(reply, await history.search(await bodyJSON(request)));
+      if (request.method === 'POST' && url.pathname === '/history/page') {
+        const { q, offset } = await bodyJSON(request);
+        return response(reply, history.local(q, offset));
+      }
+      if (request.method === 'POST' && url.pathname === '/history/peer') {
+        const { q, peer } = await bodyJSON(request);
+        if (!peer || typeof peer !== 'string') throw new Error('Нет отправителя');
+        return response(reply, await history.search(q, peer));
+      }
       if (url.pathname === '/lookup' && request.method === 'POST') {
         const { key } = await bodyJSON(request);
-        return response(reply, { job: keys.get(key) ?? null });
+        return response(reply, { job: lookup(key) });
       }
       if (url.pathname === '/control' && request.method === 'GET') return response(reply, control);
       if (url.pathname === '/control' && request.method === 'POST') {
@@ -777,8 +806,7 @@ export async function serveQueue({
           nextBefore: list.length > 100 ? list.at(-100).number : null,
         });
       }
-      if (url.pathname === '/jobs' && request.method === 'POST')
-        return response(reply, await submit(await bodyJSON(request)));
+      if (url.pathname === '/jobs' && request.method === 'POST') return response(reply, await receive(request));
       // --- отчёты: единый каталог worker (SQLite + файлы), читается тем же control API
       if (url.pathname === '/reports' && request.method === 'GET') {
         const limit = Number(url.searchParams.get('limit') ?? 200);
@@ -812,8 +840,7 @@ export async function serveQueue({
       if (action === 'wait' && request.method === 'GET') return wait(job, url.searchParams, reply);
       if (action === 'log' && request.method === 'GET') return response(reply, await log(job, url.searchParams));
       if (action === 'cancel' && request.method === 'POST') return response(reply, await cancel(job.id));
-      if (action === 'retry' && request.method === 'POST')
-        return response(reply, await submit(await bodyJSON(request), job.id));
+      if (action === 'retry' && request.method === 'POST') return response(reply, await receive(request, job.id));
       throw new Error('Неизвестная команда worker');
     })().catch((error) => response(reply, { error: error.message }, 400));
   });
@@ -926,6 +953,7 @@ export async function serveQueue({
     await saveJSON(ownerFile, processIdentity());
     ownsRoot = true;
     await settleLease();
+    history.ready();
     ready = true;
     await fs.rm(startup, { recursive: true });
     startupHeld = false;

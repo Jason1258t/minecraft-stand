@@ -415,11 +415,98 @@ function filtered() {
   );
   return sort === 'new' ? jobs : jobs.reverse();
 }
+function historySearch() {
+  show(
+    'Поиск по всем очередям',
+    `
+ <form id="history-search" autocomplete="off">
+ <label>Точный ключ постановки<input name="key" maxlength="200" placeholder="Не вводите ключ доступа"></label>
+ <label class="tools"><input type="checkbox" name="consoleKey">Мой ключ операции этой консоли · только текущая очередь</label>
+ <div class="filters">
+ <label>ID задания<input name="id"></label><label>Dev<input name="dev" placeholder="1205.3"></label>
+ <label>Название<input name="name"></label><label>Узел<input name="nodeId" placeholder="mac"></label>
+ <label>С начала дня<input type="date" name="from"></label><label>До начала дня<input type="date" name="to"></label>
+ <label>Статус<select name="status"><option value="">Любой</option>${Object.entries({ ...stateNames, ...verdictNames })
+   .map(([k, v]) => option(k, v, ''))
+   .join('')}</select></label>
+ <label>Порядок<select name="sort"><option value="desc">Сначала новые</option><option value="asc">Сначала старые</option></select></label>
+ </div>
+ <label>SHA256 декларации<input name="ref" maxlength="64" pattern="[a-f0-9]{64}"></label>
+ <label>Источники через запятую<input name="sources" placeholder="Все зарегистрированные"></label>
+ <button class="btn primary">Найти</button></form>
+ <div id="matches" role="status"></div>`,
+  );
+  const form = $('#history-search'),
+    out = $('#matches');
+  let generation = 0;
+  async function find(query) {
+    const current = ++generation;
+    out.textContent = 'Поиск…';
+    try {
+      const { data } = await request('history', query);
+      if (current !== generation || !out.isConnected) return;
+      const title =
+        data.outcome === 'found'
+          ? 'Найдено · ' + data.total
+          : data.outcome === 'not_found_verified'
+            ? 'Совпадений нет в проверенной области'
+            : 'Исход неизвестен';
+      out.innerHTML = `<h3>${e(title)}</h3>
+ ${data.conflict ? '<p class="warn">Несколько совпадений. Сверьте ID и источник.</p>' : ''}
+ <p>${data.coverage === 'complete' ? 'Проверены выбранные источники' : 'Охват неполный'}. Поиск не разрешает повторную выдачу.</p>
+ ${data.reason ? '<p>' + e(data.reason) + '</p>' : ''}
+ ${data.scopes
+   .map(
+     (s) => `<details><summary>${e(s.source)} · ${e(s.total ?? '—')} · ${e(s.reason ?? 'Полная история')}</summary>
+ <p>${e(s.nodeId ?? s.role)} · ${e(s.epoch ?? 'Эпоха не подтверждена')} · ${time(s.observedAt)}</p>
+ <p class="full">${e(s.identity?.version)} ${e(s.identity?.sha256)}</p></details>`,
+   )
+   .join('')}
+ ${data.jobs
+   .map(
+     (j) => `<article><h3>${e(j.source)} · ${e(j.name)} ${status(j)}</h3>
+ <p>${day(j.createdAt)} ${time(j.createdAt)} · ${e(j.nodeId ?? 'Без узла')} ${e(j.dev.map((d) => '#' + d).join(' '))}</p>
+ <p class="full">${e(j.id)}${j.remoteId ? ' → ' + e(j.remoteId) : ''}</p>
+ <p class="full">${e(j.ref)}</p>
+ ${j.uncertain || j.submission === 'outcome_unknown' ? '<p class="warn">Исход выдачи неизвестен</p>' : ''}
+ ${j.source === 'pool' ? action('history-open-' + j.id, 'Открыть карточку', 'quiet') : ''}</article>`,
+   )
+   .join('')}
+ ${data.cursor ? '<button class="btn">Следующая страница</button>' : ''}`;
+      if (data.cursor) out.lastElementChild.onclick = () => find({ ...query, cursor: data.cursor });
+      out.scrollIntoView({ block: 'start' });
+    } catch (error) {
+      if (error.status === 401) return login();
+      if (current === generation) out.textContent = 'Исход неизвестен. Проверьте поля и доступность источника.';
+    }
+  }
+  form.oninput = () => {
+    generation++;
+    out.replaceChildren();
+  };
+  form.onsubmit = (event) => {
+    event.preventDefault();
+    const q = Object.fromEntries([...new FormData(form)].filter(([, v]) => v));
+    if (q.consoleKey) q.consoleKey = true;
+    if (q.sources) q.sources = q.sources.split(',').map((s) => s.trim());
+    for (const key of ['from', 'to']) if (q[key]) q[key] = new Date(q[key] + 'T00:00:00').toISOString();
+    void find(q);
+  };
+  modal.addEventListener(
+    'close',
+    () => {
+      form.remove();
+      out.remove();
+    },
+    { once: true },
+  );
+}
 function historyPage() {
   return (
     heading('История и результаты') +
     `<div class="columns history"><section>
- <div class="pad filters"><input type="search" aria-label="Поиск испытаний" id="search" placeholder="Задание, профиль, Dev, SHA" value="${e(search)}">
+ <div class="pad">${action('history-search', icon('history') + ' Поиск по всем очередям', 'primary')}</div>
+ <div class="pad filters"><input type="search" aria-label="Поиск испытаний" id="search" placeholder="Среди загруженных · задание, профиль, Dev, SHA" value="${e(search)}">
  <select id="verdict" aria-label="Итог">${Object.entries({ '': 'Все итоги', ...verdictNames, cancelled: 'Отменено' })
    .map(([v, n]) => option(v, n, verdict))
    .join('')}</select>
@@ -607,6 +694,11 @@ async function click(button) {
   if (key === 'logout') {
     await request('logout', {});
     return login();
+  }
+  if (key === 'history-search') return historySearch();
+  if (key.startsWith('history-open-')) {
+    modal.close();
+    return selectJob(key.slice('history-open-'.length));
   }
   if (key === 'refresh') return connect();
   if (key === 'audit') {

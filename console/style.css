@@ -989,3 +989,19 @@ select:focus-visible {
     border-top: 1px solid var(--line);
   }
 }
+
+#history-search .filters {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+#history-search label {
+  margin: 8px 0;
+}
+#matches article,
+#matches details {
+  border-top: 1px solid var(--line);
+  padding: 12px 0;
+  overflow-wrap: anywhere;
+}
+#matches summary {
+  cursor: pointer;
+}

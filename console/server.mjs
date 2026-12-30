@@ -7,6 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { gameWindow } from './window.mjs';
 import { exportArchive } from './export.mjs';
 import { operations, requireThat, sha } from './operations.mjs';
+import { unknownHistory } from '../history.mjs';
 import { digest } from '../passport.mjs';
 
 const actions = {
@@ -232,6 +233,19 @@ export async function startConsole(config) {
         sessions.delete(sha(token));
         record('выход');
         return send(200, { ok: true });
+      }
+      if (!get && route === 'history') {
+        const query = await json(request);
+        if (query.consoleKey === true) {
+          requireThat(typeof query.key === 'string' && /^[a-zA-Z0-9_-]{16,96}$/.test(query.key));
+          query.key = digest([config.socket, actor.name, query.key]);
+          query.sources = ['pool'];
+          delete query.consoleKey;
+        }
+        const data = await api
+          .call('/history', query)
+          .catch(() => unknownHistory('Запрос отклонён или источник недоступен'));
+        return send(200, { data: data?.historyVersion === 1 ? data : unknownHistory() });
       }
       if (get && route === 'overview')
         return send(200, { user, data: await api.overview(url.searchParams.get('before')) });

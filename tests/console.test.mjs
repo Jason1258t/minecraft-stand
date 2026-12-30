@@ -139,6 +139,14 @@ test('Консоль и CLI используют одну очередь, сох
   assert.ok([200, 503].includes(duplicate.status));
   assert.equal(first.status, 200);
   const { id } = first.data;
+  assert.equal((await api('history', { key, consoleKey: true }, 1)).data.jobs[0].id, id);
+  assert.equal((await api('history', { key, consoleKey: true }, 3)).data.jobs.length, 0);
+  const history = await api('history', { id }, 0);
+  assert.equal(history.data.jobs[0].id, id);
+  assert.equal(history.data.jobs[0].state, 'queued');
+  assert.ok(!JSON.stringify(history).includes(key));
+  assert.equal((await api('history', { id }, 0, key, 'https://invalid.example')).status, 403);
+  assert.equal((await api('history', { action: 'cancel', id }, 0)).data.outcome, 'unknown');
   assert.equal((await action({ ...submit, ref: 'a'.repeat(64) }, 1, key)).status, 409);
   assert.equal((await action({ action: 'cancel', id }, 3)).status, 403);
   await stop();
