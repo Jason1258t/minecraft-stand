@@ -7,6 +7,7 @@ import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
+const displays = new WeakMap();
 export const CAPTURE_SOURCE = path.join(path.dirname(fileURLToPath(import.meta.url)), 'capture', 'Capture.java');
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -81,7 +82,9 @@ export async function startDisplay({ xvfb, dir, size = [1280, 720], signal, firs
           /* Завершился между проверками. */
         }
     };
-    return { display: `:${n}`, env: { DISPLAY: `:${n}`, XAUTHORITY: auth }, stop };
+    const display = { display: `:${n}`, env: { DISPLAY: `:${n}`, XAUTHORITY: auth }, stop };
+    displays.set(display, { env: { ...display.env }, alive: () => !exited && !child.killed });
+    return display;
   }
   throw new Error('Не удалось поднять Xvfb: нет свободного номера экрана');
 }
@@ -109,4 +112,72 @@ export function captureFrame({ java, env, file, signal, timeoutMs = 120_000 }) {
       else reject(new Error(`Снимок экрана не получен: ${out.trim() || `код ${code}`}`));
     });
   });
+}
+
+/** Работает только с живым объектом собственного Xvfb. Хост подтверждает единственное окно игры. */
+export async function gameDisplayAction(display, java, input, verify) {
+  const held = displays.get(display);
+  if (process.platform !== 'linux' || !held?.alive() || !path.isAbsolute(java) || path.basename(java) !== 'java')
+    throw new Error('unsupported: нет отдельного дисплея игры');
+  const args =
+    input.type === 'frame'
+      ? ['frame']
+      : input.type === 'tap'
+        ? ['tap', input.key, input.ms]
+        : input.type === 'mouse'
+          ? ['mouse', input.button, input.x, input.y]
+          : [];
+  if (
+    !args.length ||
+    args.some((v) => !['number', 'string'].includes(typeof v) || !/^[a-zA-Z0-9]{1,10}$/.test(String(v)))
+  )
+    throw new Error('Неизвестный ввод игры');
+  verify();
+  const helper = spawn(java, ['-Djava.awt.headless=false', path.join(path.dirname(CAPTURE_SOURCE), 'GameInput.java')], {
+    env: { ...held.env, LANG: 'C' },
+    stdio: ['pipe', 'pipe', 'ignore'],
+  });
+  const result = new Promise((resolve, reject) => {
+    let ready = false,
+      total = 0,
+      expired = false;
+    const chunks = [];
+    const timer = setTimeout(() => {
+      expired = true;
+      helper.stdin.end();
+      reject(new Error('Истёк срок операции дисплея'));
+    }, 10000);
+    helper.once('error', reject);
+    helper.stdin.on('error', reject);
+    helper.stdout.on('data', (chunk) => {
+      if (!ready) {
+        try {
+          if (expired || chunk[0] !== 1 || !held.alive()) throw new Error('Дисплей недоступен');
+          verify();
+          ready = true;
+          helper.stdin.end(args.join(' ') + '\n');
+          chunk = chunk.subarray(1);
+        } catch (error) {
+          helper.stdin.end();
+          reject(error);
+          return;
+        }
+      }
+      total += chunk.length;
+      if (total <= 2097152) chunks.push(chunk);
+    });
+    helper.once('close', (code) => {
+      clearTimeout(timer);
+      if (code !== 0 || !ready || total > 2097152) reject(new Error('Операция дисплея не подтверждена'));
+      else resolve(Buffer.concat(chunks));
+    });
+  });
+  return result;
+}
+
+export function hasGameDisplay(display, client) {
+  const held = displays.get(display);
+  if (process.platform !== 'linux' || !held?.alive() || !client?.current()) return false;
+  const env = fs.readFileSync('/proc/' + client.identity.pid + '/environ', 'utf8').split('\0');
+  return Object.entries(held.env).every(([key, value]) => env.includes(key + '=' + value)) && client.current();
 }
