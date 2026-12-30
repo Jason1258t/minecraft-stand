@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { changeControl } from '../dispatch.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -22,7 +23,7 @@ function fixture(t) {
   };
   const lease = {
     id: 'a',
-    generation: 2,
+    since: 2,
     actor: 'owner',
     ref: grant.ref,
     job: 'run1',
@@ -131,4 +132,37 @@ test('Отказ штатной остановки сохраняет блоки
   await assert.rejects(c.close());
   assert.ok(fs.existsSync(path.join(f.root, 'slot.lock')));
   assert.throws(() => openControl({ ...f, grant: { ...f.grant, permit: 'next' } }));
+});
+
+test('Окно очереди привязано к id и since независимо от revision', async (t) => {
+  const f = fixture(t);
+  const jobs = new Map([['run1', { id: 'run1', state: 'running', ref: { sha256: f.grant.ref } }]]);
+  let state = { revision: 0 };
+  const change = (action) => {
+    state = changeControl(state, jobs, {
+      action,
+      id: 'run1',
+      actor: 'owner',
+      client: 'A',
+      minutes: 1,
+      lease: state.lease?.id,
+      revision: state.revision,
+    });
+  };
+  change('reserve');
+  f.host.currentLease = () => state.lease;
+  for (const o of [f.grant, f.cmd]) Object.assign(o, { lease: state.lease.id, generation: state.lease.since });
+  assert.throws(() => openControl(f));
+  change('open');
+  const stale = path.join(f.root, 'control.sock');
+  fs.writeFileSync(stale, '');
+  assert.throws(() => openControl(f));
+  fs.unlinkSync(stale);
+  const c = openControl(f);
+  change('checkpoint');
+  await c.request('owner', f.cmd);
+  state.lease.since--;
+  await assert.rejects(c.request('owner', { ...f.cmd, seq: 2 }));
+  await c.close();
+  assert.deepEqual(f.counts(), [1, 1]);
 });

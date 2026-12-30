@@ -15,12 +15,29 @@ export function ownedJvm(child) {
   requireAccess(child instanceof ChildProcess && child.spawnfile && path.basename(child.spawnfile) === 'java');
   const identity = processIdentity(child.pid);
   requireAccess(identity && !identity.zombie);
+  function matchesProcess() {
+    if (process.platform !== 'linux') return true;
+    const base = '/proc/' + identity.pid;
+    try {
+      const status = fs.readFileSync(base + '/status', 'utf8');
+      return (
+        path.isAbsolute(child.spawnfile) &&
+        fs.realpathSync(base + '/exe') === fs.realpathSync(child.spawnfile) &&
+        Number(/^PPid:\s+(\d+)$/m.exec(status)?.[1]) === process.pid &&
+        fs.statSync(base).uid === process.getuid()
+      );
+    } catch {
+      return false;
+    }
+  }
+  requireAccess(matchesProcess());
   function current() {
     return (
       child.pid === identity.pid &&
       child.exitCode === null &&
       child.signalCode === null &&
       !child.killed &&
+      matchesProcess() &&
       processAlive(identity)
     );
   }
@@ -123,7 +140,8 @@ export function openControl({ root, grant: input, profile, host, preflight = fal
         performance.now() < deadline &&
         lease?.id === grant.lease &&
         lease.actor === grant.actor &&
-        lease.generation === grant.generation &&
+        lease.since === grant.generation &&
+        lease.openedAt >= lease.since &&
         lease.ref === grant.ref &&
         lease.job === grant.run &&
         lease.openedAt > 0 &&
@@ -135,6 +153,7 @@ export function openControl({ root, grant: input, profile, host, preflight = fal
   };
   active();
   profile.validate(grant, host);
+  requireAccess(!fs.existsSync(path.join(root, 'control.sock')));
   if (preflight) {
     requireAccess(
       !fs.existsSync(lock) &&
