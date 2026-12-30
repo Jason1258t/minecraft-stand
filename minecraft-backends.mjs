@@ -258,6 +258,7 @@ export const minecraftClientBackend = {
     if (Object.entries(hostEnv).some(([k, v]) => !/^[A-Z_][A-Z0-9_]*$/.test(k) || typeof v !== 'string'))
       throw new Error('worker.display.env: переменные A-Z_ со строковыми значениями');
     const env = { ...baseEnv(context), ...stepEnvironment(context), ...hostEnv, ...state.display.env };
+    let finishWindow;
     const frames = [];
     const framesDir = path.join(context.game, '.stand-frames');
     await fs.mkdir(framesDir, { recursive: true });
@@ -281,7 +282,7 @@ export const minecraftClientBackend = {
       output: context.output,
       // Клиент не читает консоль: остановка — SIGTERM группе, штатный выход через shutdown hook.
       scenario: { stopGraceSeconds: 60, ...scenario, commands: [], stopCommand: undefined },
-      async onReady({ stop, exited, signal }) {
+      async onReady({ stop, exited, signal }, child) {
         let elapsed = 0;
         for (const frame of scenario.frames ?? []) {
           const wait = (frame.afterReadySeconds ?? 0) - elapsed;
@@ -298,9 +299,20 @@ export const minecraftClientBackend = {
         }
         if (scenario.holdSeconds) await new Promise((resolve) => setTimeout(resolve, scenario.holdSeconds * 1000));
         if (context.onReady && !exited() && !signal?.aborted) await context.onReady({ stop, exited, signal });
+        if (context.onClientReady && !exited() && !signal?.aborted)
+          finishWindow = await context.onClientReady({
+            child,
+            display: state.display,
+            java,
+            game: context.game,
+            stop,
+            exited,
+            signal,
+          });
         stop();
       },
     });
+    if (finishWindow) await finishWindow();
     // Кадр не снят или однотонный (чёрный экран, пустой Xvfb) — провал приёмки.
     for (const frame of scenario.frames ?? []) {
       const shot = frames.find((f) => f.name === frame.name);

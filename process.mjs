@@ -184,7 +184,7 @@ export async function runProcess({
       // Backend сам решает, когда остановить (например, после кадров клиента).
       if (onReady)
         Promise.resolve()
-          .then(() => onReady({ stop: planned, exited: () => closed, signal: hookSignal }))
+          .then(() => onReady({ stop: planned, exited: () => closed, signal: hookSignal }, child))
           .then(() => {
             readyComplete = true;
           })

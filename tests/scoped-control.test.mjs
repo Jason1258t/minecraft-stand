@@ -166,3 +166,49 @@ test('Окно очереди привязано к id и since независи
   await c.close();
   assert.deepEqual(f.counts(), [1, 1]);
 });
+
+test('Доверенный вызов клиента получает свой процесс, закрывается после выхода, адаптер его не видит', async (t) => {
+  const { registerHooks } = await import('node:module');
+  if (!registerHooks) return t.skip('Нужны синхронные хуки Node');
+  const f = fixture(t);
+  const hooks = registerHooks({
+    resolve(specifier, context, next) {
+      if (specifier === './process.mjs' && context.parentURL.endsWith('minecraft-backends.mjs?fixture')) {
+        const fixture = `export async function runProcess({onReady}) {
+          let stopped = false;
+          await onReady({stop:()=>stopped=true, exited:()=>false, signal:new AbortController().signal},{fixture:true});
+          if(!stopped) throw new Error('Нет остановки');
+          return {checks:[]};
+        }`;
+        return { url: 'data:text/javascript,' + encodeURIComponent(fixture), shortCircuit: true };
+      }
+      return next(specifier, context);
+    },
+  });
+  t.after(() => hooks.deregister());
+  const { minecraftClientBackend } = await import('../minecraft-backends.mjs?fixture');
+  fs.mkdirSync(path.join(f.root, 'bin'));
+  fs.writeFileSync(path.join(f.root, 'bin/java'), '');
+  const order = [];
+  const display = { env: {} };
+  await minecraftClientBackend.run({
+    game: f.root,
+    java: f.root,
+    step: { client: {} },
+    resources: { memoryMiB: 64 },
+    worker: { display: {} },
+    state: { display, launch: { jvm: [], game: [] } },
+    scenario: { readyText: 'fixture' },
+    onReady: (hooks) => {
+      assert.equal(hooks.child, undefined);
+      order.push('adapter');
+    },
+    onClientReady: ({ child, display: actual }) => {
+      assert.equal(child.fixture, true);
+      assert.equal(actual, display);
+      order.push('owner');
+      return () => order.push('close');
+    },
+  });
+  assert.deepEqual(order, ['adapter', 'owner', 'close']);
+});

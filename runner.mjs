@@ -28,7 +28,7 @@ async function saveJSON(file, value) {
   await fs.rename(tmp, file);
 }
 
-export async function runJob(ref, { store, outputRoot, workRoot, worker, signal, onEvent = () => {} }) {
+export async function runJob(ref, { store, outputRoot, workRoot, worker, signal, onClientReady, onEvent = () => {} }) {
   const job = checkJob(await store.json(ref, { signal }));
   const identity = await installedIdentity();
   checkIdentity(worker?.identity ?? identity, 'worker');
@@ -184,6 +184,8 @@ export async function runJob(ref, { store, outputRoot, workRoot, worker, signal,
         const backendResult = await backend.run({
           ...context,
           signal: executing,
+          // Только родительский процесс может передать функцию, в декларации такого права нет.
+          onClientReady: onClientReady && ((hooks) => onClientReady({ ...hooks, ref: ref.sha256, stepId: step.id })),
           launchExtra: context.adapters.flatMap((a) => a.adapter.launchArgs?.(context, a.options) ?? []),
         });
         outcome = backendResult.process;
