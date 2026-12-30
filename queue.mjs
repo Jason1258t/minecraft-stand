@@ -14,6 +14,7 @@ import { createPool } from './pool.mjs';
 import { makeSlot, reason, requirements, order } from './slot.mjs';
 import { changeControl, nextJob, orderedQueue } from './dispatch.mjs';
 import { jobClosure } from './bundle.mjs';
+import { checkIdentity } from './contract.mjs';
 import { checkJob } from './job.mjs';
 import { collectReportFiles, openReports } from './reports.mjs';
 import { digest } from './passport.mjs';
@@ -85,7 +86,9 @@ export async function serveQueue({ root, worker, socket = path.join(root, 'worke
   const store = new ArtifactStore(path.join(root, 'store'));
   await store.init();
   const reports = await openReports(root);
-  const identity = await installedIdentity();
+  const dispatcher = await installedIdentity();
+  // Диспетчер не запускает игру. При восстановлении сохраняем закреплённые версии слотов и деклараций.
+  const identity = worker.pool?.runner ? checkIdentity(worker.pool.runner, 'pool.runner') : dispatcher;
   worker = { ...worker, identity: { ...identity, protocolVersion: 1 } };
   const controlFile = path.join(root, 'dispatch.json');
   let control = (await existing(controlFile))
@@ -148,6 +151,7 @@ export async function serveQueue({ root, worker, socket = path.join(root, 'worke
   const pool = worker.pool
     ? createPool({
         nodes: worker.pool.nodes,
+        dispatcher,
         jobs,
         identity,
         store,

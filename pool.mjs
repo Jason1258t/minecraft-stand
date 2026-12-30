@@ -9,7 +9,7 @@ import { jobClosure } from './bundle.mjs';
 const final = new Set(['done', 'cancelled', 'error']);
 const timeout = () => AbortSignal.timeout(4500);
 
-export function createPool({ nodes, jobs, identity, store, control, serial, persist, notify, stopping }) {
+export function createPool({ nodes, jobs, identity, dispatcher, store, control, serial, persist, notify, stopping }) {
   if (!Array.isArray(nodes) || !nodes.length || new Set(nodes.map((n) => n.nodeId)).size !== nodes.length)
     throw new Error('Проверьте реестр пула');
   for (const n of nodes) {
@@ -52,6 +52,7 @@ export function createPool({ nodes, jobs, identity, store, control, serial, pers
   function snapshot() {
     return {
       version: 1,
+      dispatcher,
       revision: control().revision,
       paused: control().paused,
       nodes: registry.map((n) => {
@@ -166,7 +167,7 @@ export function createPool({ nodes, jobs, identity, store, control, serial, pers
         reason(slots.get(node.nodeId), job.need)
       )
         return null;
-      const binding = { nodeId: node.nodeId, slotId: node.slotId, ref: job.ref.sha256, identity };
+      const binding = { nodeId: node.nodeId, slotId: node.slotId, ref: job.ref.sha256, identity, dispatcher };
       await save(job, {
         state: 'running',
         startedAt: new Date().toISOString(),
@@ -206,7 +207,7 @@ export function createPool({ nodes, jobs, identity, store, control, serial, pers
   }
   function schedule() {
     if (stopping()) return;
-    for (const job of orderedQueue(jobs, control)) {
+    for (const job of orderedQueue(jobs, control())) {
       if ([...preparing.values()].includes(job.id)) continue;
       const node = registry.find((n) => !block(n, job.need));
       if (!node) {
