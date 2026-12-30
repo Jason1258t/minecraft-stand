@@ -7,7 +7,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { relativeFile } from './files.mjs';
 import { runProcess } from './process.mjs';
-import { clientLaunch, checkVersionId } from './minecraft.mjs';
+import { clientLaunch, checkVersionId, offlineUuid } from './minecraft.mjs';
 import { startDisplay, captureFrame } from './display.mjs';
 
 const invalid = (message) => {
@@ -223,6 +223,16 @@ export const minecraftClientBackend = {
   async prepare(context) {
     const { game, step, worker } = context;
     if (!worker?.display?.xvfb) throw new Error('Worker не объявил display.xvfb для клиентского шага');
+    const profile = await context.prepareClient?.();
+    context.signal?.throwIfAborted();
+    if (
+      context.prepareClient &&
+      (!/^[a-zA-Z0-9_]{1,16}$/.test(profile?.player ?? '') ||
+        typeof profile.player !== 'string' ||
+        profile.uuid !== offlineUuid(profile.player) ||
+        step.client.args?.length)
+    )
+      invalid('Не подтверждён частный офлайн-профиль клиента');
     await fs.mkdir(path.join(game, '.home'), { recursive: true });
     const file = path.join(game, 'options.txt');
     const options = await readKeyValue(file, ':');
@@ -238,7 +248,18 @@ export const minecraftClientBackend = {
     const natives = path.join(path.dirname(game), 'natives');
     await fs.mkdir(natives, { recursive: true });
     const size = step.client.size ?? [1280, 720];
-    const launch = await clientLaunch({ game, version: step.client.version, natives, size });
+    const launch = await clientLaunch({ game, version: step.client.version, natives, size, player: profile?.player });
+    if (profile) {
+      for (const [flag, expected] of [
+        ['--username', profile.player],
+        ['--uuid', profile.uuid],
+      ]) {
+        const matches = launch.game.filter((v) => v === flag || v.startsWith(flag + '='));
+        const i = launch.game.indexOf(flag);
+        if (matches.length !== 1 || i < 0 || launch.game[i + 1] !== expected)
+          invalid('Аргументы клиента не совпадают с профилем');
+      }
+    }
     if (launch.missing.length)
       throw new Error(`В закреплённых деревьях нет библиотек: ${launch.missing.slice(0, 5).join(', ')}`);
     context.state.launch = launch;

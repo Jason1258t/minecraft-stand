@@ -28,8 +28,19 @@ async function saveJSON(file, value) {
   await fs.rename(tmp, file);
 }
 
-export async function runJob(ref, { store, outputRoot, workRoot, worker, signal, onClientReady, onEvent = () => {} }) {
+export async function runJob(
+  ref,
+  { store, outputRoot, workRoot, worker, signal, prepareClient, onClientReady, onEvent = () => {} },
+) {
   const job = checkJob(await store.json(ref, { signal }));
+  if (
+    prepareClient !== undefined &&
+    (typeof prepareClient !== 'function' ||
+      typeof onClientReady !== 'function' ||
+      job.steps.length !== 1 ||
+      job.steps[0].backend !== 'minecraft-client')
+  )
+    throw new Error('Для частного профиля нужен один клиент и его владелец');
   const identity = await installedIdentity();
   checkIdentity(worker?.identity ?? identity, 'worker');
   if (job.runner.version !== identity.version || job.runner.sha256 !== identity.sha256)
@@ -176,7 +187,13 @@ export async function runJob(ref, { store, outputRoot, workRoot, worker, signal,
               for (const adapter of ready) await adapter.adapter.onReady({ ...context, ...hooks }, adapter.options);
             }
           : null;
-        await backend.prepare?.({ ...context, signal: preparing });
+        await backend.prepare?.({
+          ...context,
+          signal: preparing,
+          prepareClient:
+            prepareClient &&
+            (() => prepareClient({ game, step: structuredClone(step), ref: ref.sha256, signal: preparing })),
+        });
         preparing.throwIfAborted();
         await event('execute', { step: step.id });
         const executing = combine(overall, timed(step.timeoutSeconds));

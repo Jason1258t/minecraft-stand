@@ -212,3 +212,66 @@ test('Доверенный вызов клиента получает свой �
   });
   assert.deepEqual(order, ['adapter', 'owner', 'close']);
 });
+
+test('Профиль клиента проверяется до дисплея, подмена имени и UUID исключена', async (t) => {
+  const { registerHooks } = await import('node:module');
+  if (!registerHooks) return t.skip('Нужны синхронные хуки Node');
+  const f = fixture(t);
+  const marker = path.join(f.root, 'display-opened');
+  const hooks = registerHooks({
+    resolve(specifier, ctx, next) {
+      if (specifier === './display.mjs' && ctx.parentURL.endsWith('?profile')) {
+        const body =
+          "import fs from 'node:fs';export function captureFrame(){} export function startDisplay(){fs.writeFileSync(" +
+          JSON.stringify(marker) +
+          ",'fixture');return {env:{}}}";
+        return { url: 'data:text/javascript,' + encodeURIComponent(body), shortCircuit: true };
+      }
+      return next(specifier, ctx);
+    },
+  });
+  t.after(() => hooks.deregister());
+  const { minecraftClientBackend } = await import('../minecraft-backends.mjs?profile');
+  const { offlineUuid } = await import('../minecraft.mjs');
+  const game = path.join(f.root, 'game'),
+    dir = path.join(game, 'versions', 'fixture');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'fixture.jar'), '');
+  const version = (extra) =>
+    fs.writeFileSync(
+      path.join(dir, 'fixture.json'),
+      JSON.stringify({
+        mainClass: 'game',
+        arguments: { game: ['--username', '${auth_player_name}', '--uuid', '${auth_uuid}', ...extra] },
+      }),
+    );
+  version([]);
+  const profile = { player: 'PlayerOne', uuid: offlineUuid('PlayerOne') };
+  const context = {
+    game,
+    state: {},
+    worker: { display: { xvfb: 'fixture' } },
+    step: { client: { version: 'fixture' } },
+    prepareClient: () => profile,
+  };
+  const prepare = (patch) => minecraftClientBackend.prepare({ ...context, ...patch });
+  await assert.rejects(
+    prepare({
+      prepareClient: () => {
+        throw new Error('Нет состава');
+      },
+    }),
+    /Нет состава/,
+  );
+  await assert.rejects(prepare({ prepareClient: () => ({ ...profile, uuid: offlineUuid('Other') }) }));
+  await assert.rejects(prepare({ step: { client: { version: 'fixture', args: ['--username', 'Other'] } } }));
+  version(['--uuid=duplicate']);
+  await assert.rejects(prepare({}), /Аргументы/);
+  assert.equal(fs.existsSync(marker), false);
+  version([]);
+  await prepare({});
+  assert.equal(fs.readFileSync(marker, 'utf8'), 'fixture');
+  assert.deepEqual(context.state.launch.game, ['--username', profile.player, '--uuid', profile.uuid]);
+  await prepare({ prepareClient: undefined });
+  assert.equal(context.state.launch.game[1], 'StandTest');
+});
