@@ -1,0 +1,134 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { randomBytes } from 'node:crypto';
+import { openControl, controlReceipt, ownedJvm } from '../scoped-control.mjs';
+import { serveControl, requestControl } from '../scoped-socket.mjs';
+
+function fixture(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'stand-slot-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const grant = {
+    lease: 'a',
+    generation: 2,
+    actor: 'owner',
+    ref: 'a'.repeat(64),
+    permit: 'one',
+    run: 'run1',
+    kind: 'fixture',
+    until: Date.now() + 30000,
+  };
+  const lease = {
+    id: 'a',
+    generation: 2,
+    actor: 'owner',
+    ref: grant.ref,
+    job: 'run1',
+    openedAt: Date.now(),
+    until: grant.until,
+  };
+  const cmd = { lease: 'a', generation: 2, run: 'run1', action: 'sample', seq: 1 };
+  let stops = 0,
+    actions = 0;
+  const host = { currentLease: () => lease, owned: () => true, stop: async () => ++stops === 1 };
+  const profile = {
+    supported: () => true,
+    validate() {},
+    check(op) {
+      assert.equal(op.action, 'sample');
+    },
+    perform: async () => ++actions,
+  };
+  return { root, grant, lease, cmd, host, profile, counts: () => [actions, stops] };
+}
+
+test('Сверка допуска не расходует его. Запрет конфликтов окна, чужого владельца, PID, поколения и повтора', async (t) => {
+  const f = fixture(t);
+  assert.throws(() => ownedJvm({ pid: 1 }));
+  assert.throws(() => openControl({ ...f, host: {} }), /unsupported/);
+  assert.throws(() => openControl({ ...f, grant: { ...f.grant, until: Date.now() - 1 } }));
+  assert.equal(openControl({ ...f, preflight: true }).supported, true);
+  assert.deepEqual(fs.readdirSync(f.root), []);
+  const c = openControl(f);
+  assert.throws(() => openControl({ ...f, grant: { ...f.grant, permit: 'second' } }));
+  await assert.rejects(c.request('other', f.cmd));
+  for (const patch of [
+    { pid: 1 },
+    { generation: 3 },
+    { run: 'other' },
+    { lease: 'b' },
+    { seq: 2 },
+    { action: 'shell' },
+  ])
+    await assert.rejects(c.request('owner', { ...f.cmd, ...patch }));
+  const first = c.request('owner', f.cmd);
+  await assert.rejects(c.request('owner', f.cmd));
+  await first;
+  await assert.rejects(c.request('owner', f.cmd));
+  await c.request('owner', { ...f.cmd, seq: 2, action: 'stop' });
+  assert.equal(controlReceipt(f.root, f.grant, 'owner', 1).value, 1);
+  assert.throws(() => controlReceipt(f.root, f.grant, 'other', 1));
+  assert.throws(() => openControl(f));
+  assert.deepEqual(f.counts(), [1, 1]);
+  assert.match(fs.readFileSync(path.join(f.root, 'actions.jsonl'), 'utf8'), /denied/);
+});
+
+test('Отзыв и истечение закрывают слот независимо от отправителя', async (t) => {
+  const f = fixture(t);
+  const c = openControl(f);
+  f.lease.closing = true;
+  await assert.rejects(c.request('owner', f.cmd));
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  assert.deepEqual(f.counts(), [0, 1]);
+  await c.close();
+});
+
+test('Потерянный результат не повторяется после неопределённого действия', async (t) => {
+  const f = fixture(t);
+  f.profile.perform = () => {
+    throw new Error('обрыв');
+  };
+  const c = openControl(f);
+  await assert.rejects(c.request('owner', f.cmd), /обрыв/);
+  assert.equal(controlReceipt(f.root, f.grant, 'owner', 1).state, 'unknown');
+  assert.equal(controlReceipt(f.root, f.grant, 'owner', 2).state, 'absent');
+  await assert.rejects(c.request('owner', f.cmd));
+  assert.deepEqual(f.counts(), [0, 1]);
+});
+
+test('Закрытый сокет принимает только ключ окна, статус восстанавливает квитанцию', async (t) => {
+  const f = fixture(t);
+  const c = openControl(f);
+  const token = randomBytes(32).toString('hex');
+  const stop = await serveControl(f.root, c, 'owner', token);
+  try {
+    await assert.rejects(requestControl(f.root, f.cmd, '0'.repeat(64)));
+    const receipt = await requestControl(f.root, f.cmd, token);
+    assert.deepEqual(await requestControl(f.root, { ...f.cmd, action: 'status' }, token), receipt);
+    assert.deepEqual(f.counts(), [1, 0]);
+  } finally {
+    await stop();
+  }
+  assert.ok(!fs.readFileSync(path.join(f.root, 'actions.jsonl'), 'utf8').includes(token));
+});
+
+test('Произвольное имя дисплея не разрешает доступ и запуск помощника', async () => {
+  const { gameDisplayAction, hasGameDisplay } = await import('../display.mjs');
+  const fake = { display: ':1', env: { DISPLAY: ':1' } };
+  assert.equal(hasGameDisplay(fake), false);
+  await assert.rejects(
+    gameDisplayAction(fake, '/nonexistent/java', { type: 'frame' }, () => assert.fail()),
+    /unsupported/,
+  );
+});
+
+test('Отказ штатной остановки сохраняет блокировку до ручной сверки', async (t) => {
+  const f = fixture(t);
+  f.host.stop = () => false;
+  const c = openControl(f);
+  await assert.rejects(c.close());
+  assert.ok(fs.existsSync(path.join(f.root, 'slot.lock')));
+  assert.throws(() => openControl({ ...f, grant: { ...f.grant, permit: 'next' } }));
+});
