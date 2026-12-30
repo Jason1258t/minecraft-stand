@@ -26,6 +26,7 @@ export async function releaseFiles(root) {
       else if (
         stat.isFile() &&
         (['console/index.html', 'console/app.js', 'console/style.css'].includes(rel) ||
+          name === 'windows-host.ps1' ||
           name.endsWith('.mjs') ||
           name.endsWith('.md') ||
           name === 'package.json' ||

@@ -17,6 +17,7 @@ class GameInput {
             case "A" -> KeyEvent.VK_A;
             case "S" -> KeyEvent.VK_S;
             case "D" -> KeyEvent.VK_D;
+            case "F9" -> KeyEvent.VK_F9;
             case "E" -> KeyEvent.VK_E;
             case "SHIFT" -> KeyEvent.VK_SHIFT;
             case "SPACE" -> KeyEvent.VK_SPACE;
@@ -40,6 +41,11 @@ class GameInput {
         if (request == null) return;
         var fields = request.split(" ");
         switch (fields[0]) {
+            case "release" -> {
+                for (String name : "W A S D E SHIFT SPACE ESCAPE F9 1 2 3 4 5 6 7 8 9".split(" "))
+                    robot.keyRelease(key(name));
+                robot.mouseRelease(InputEvent.BUTTON1_DOWN_MASK | InputEvent.BUTTON3_DOWN_MASK);
+            }
             case "frame" -> {
                 var out = new ByteArrayOutputStream();
                 if (!ImageIO.write(robot.createScreenCapture(screen), "png", out) || out.size() > 2097152)

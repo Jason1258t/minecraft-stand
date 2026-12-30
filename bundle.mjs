@@ -36,7 +36,7 @@ export async function freezeJob(spec, store, { base = process.cwd(), signal } = 
  * Все байты задания. available=true — для отправителя: входы, которых у него нет (дистрибутивы, заранее
  * зарегистрированные на worker через capture), пропускаются; полноту замыкания проверяет worker при постановке.
  */
-export async function jobClosure(job, store, { signal, available = false } = {}) {
+export async function jobClosure(job, store, { signal, available = false, remoteWorld = false } = {}) {
   checkJob(job);
   const refs = new Map();
   const present = async (ref) => {
@@ -47,6 +47,7 @@ export async function jobClosure(job, store, { signal, available = false } = {})
     return Boolean(st?.isFile());
   };
   for (const [owner, key, tree] of slots(job)) {
+    if (key === 'input' && owner.fromJob && (available || remoteWorld)) continue;
     const ref = owner[key];
     if (available && !(await present(ref))) continue;
     refs.set(ref.sha256, ref);
@@ -71,7 +72,7 @@ export async function jobClosure(job, store, { signal, available = false } = {})
   }
   return [...refs.values()];
 }
-export async function transferJob(ref, from, to, { signal } = {}) {
+export async function transferJob(ref, from, to, { signal, remoteWorld = false } = {}) {
   const job = checkJob(await from.json(ref, { signal }));
   const closure = [ref, ...(await jobClosure(job, from, { signal, available: true }))];
   for (const input of closure) {
@@ -82,6 +83,6 @@ export async function transferJob(ref, from, to, { signal } = {}) {
       throw new Error(`Изменились байты входа ${input.sha256}`);
   }
   // Входы, которых не было у отправителя, должны уже лежать у получателя.
-  await jobClosure(job, to, { signal });
+  await jobClosure(job, to, { signal, remoteWorld });
   return { job, ref };
 }

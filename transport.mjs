@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { workerRequest } from './queue-client.mjs';
+import { workerRequest, workerRequestBytes } from './queue-client.mjs';
 import {
   bridgeRequest,
   bridgeRequestBytes,
@@ -144,7 +144,7 @@ export async function requestTarget(target, request, { signal } = {}) {
   return JSON.parse(answer.trim());
 }
 /** Байты входа через мост: мост сверяет SHA256 и сам кладёт их в CAS worker. */
-async function uploadBridge(target, source, closure, { signal } = {}) {
+export async function uploadBridge(target, source, closure, { signal } = {}) {
   const token = await bridgeToken(target);
   for (const input of closure) {
     signal?.throwIfAborted();
@@ -171,7 +171,8 @@ export async function submitTarget(ref, source, target, { key, note = '', by = '
   if (target.kind === 'bridge') {
     const closure = [ref, ...(await jobClosure(job, source, { signal, available: true }))];
     await uploadBridge(target, source, closure, { signal });
-  } else if (target.kind === 'local') await transferJob(ref, source, new ArtifactStore(target.storeRoot), { signal });
+  } else if (target.kind === 'local')
+    await transferJob(ref, source, new ArtifactStore(target.storeRoot), { signal, remoteWorld: !!health.pool });
   else {
     const closure = [ref, ...(await jobClosure(job, source, { signal, available: true }))];
     const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'minecraft-stand-send-'));
@@ -198,12 +199,10 @@ export async function waitTarget(target, id, { timeout = 600, since = 0, until =
 }
 /** Результаты задания через мост: список файлов и байты по одному, каждый со своим SHA256. */
 async function pullBridge(target, job, destination, { signal, maxBytes = 1024 ** 3 } = {}) {
-  const token = await bridgeToken(target);
-  const listing = await bridgeRequest(target.socket, {
-    path: `/bridge/jobs/${encodeURIComponent(job.id)}/files`,
-    token,
-    signal,
-  });
+  const local = target.kind === 'local';
+  const token = local ? null : await bridgeToken(target);
+  const base = (local ? '' : '/bridge') + '/jobs/' + encodeURIComponent(job.id) + '/files';
+  const listing = await (local ? workerRequest : bridgeRequest)(target.socket, { path: base, token, signal });
   const files = [...(listing.files ?? [])].sort((a, b) => a.size - b.size);
   let total = 0;
   const skipped = [];
@@ -213,8 +212,8 @@ async function pullBridge(target, job, destination, { signal, maxBytes = 1024 **
       skipped.push(file.name);
       continue;
     }
-    const bytes = await bridgeRequestBytes(target.socket, {
-      path: `/bridge/jobs/${encodeURIComponent(job.id)}/files/${filePath(file.name)}`,
+    const bytes = await (local ? workerRequestBytes : bridgeRequestBytes)(target.socket, {
+      path: base + '/' + filePath(file.name),
       token,
       signal,
     });
@@ -233,7 +232,9 @@ export async function pullTarget(target, job, destination, { signal } = {}) {
   checkTarget(target);
   if (!['done', 'error', 'cancelled'].includes(job.state)) return null;
   await fs.mkdir(destination, { recursive: true });
-  if (target.kind === 'bridge') await pullBridge(target, job, destination, { signal });
+  if (job.binding && !job.output && target.kind === 'ssh')
+    throw new Error('Для выгрузки из пула используйте мост отправителя');
+  if (target.kind === 'bridge' || (job.binding && !job.output)) await pullBridge(target, job, destination, { signal });
   else if (job.output && target.kind === 'local') await fs.cp(job.output, destination, { recursive: true });
   else if (job.output) await run('rsync', rsyncArgs(target, [`remote:${job.output}/`, `${destination}/`]), { signal });
   await fs.writeFile(path.join(destination, 'queue-job.json'), JSON.stringify(job, null, 2));

@@ -20,7 +20,7 @@ import { ArtifactStore } from './store.mjs';
 import { jobClosure } from './bundle.mjs';
 import { checkJob } from './job.mjs';
 import { relativeFile } from './files.mjs';
-import { workerRequest } from './queue-client.mjs';
+import { workerRequest, workerRequestBytes } from './queue-client.mjs';
 
 export const BRIDGE_PROTOCOL = 1;
 const SHA = /^[a-f0-9]{64}$/;
@@ -103,6 +103,8 @@ export async function serveBridge({
   if (Buffer.byteLength(socket) > 100) throw new Error('Путь Unix socket должен быть короче 101 байта');
   const list = Object.entries(peers ?? {});
   if (!list.length) throw new Error('Нужен хотя бы один отправитель с токеном');
+  if (list.some(([, p]) => p?.slot) && list.length !== 1)
+    throw new Error('Для слота нужен отдельный мост с одним диспетчером');
   for (const [id, peer] of list) {
     if (!PEER_ID.test(id)) throw new Error(`Недопустимое имя отправителя: ${id}`);
     if (typeof peer?.token !== 'string' || peer.token.length < 16)
@@ -134,11 +136,29 @@ export async function serveBridge({
   /** Владение заданием: чужое задание отправителю не показывается и не отменяется. */
   const ownJob = async (peer, id) => {
     const owner = await readOwner(peer);
-    const entry = owner.jobs[id];
+    let entry = owner.jobs[id];
+    // После сбоя между commit worker и owners восстанавливаем только единственного владельца выделенного слота.
+    if (!entry && peers[peer].slot === true) {
+      const { job } = await workerCall({ path: '/jobs/' + id });
+      const info = await workerCall({ path: '/slot' });
+      if (job?.binding?.slotId === info.slotId && job.id === id && job.key === id)
+        entry = await remember(peer, id, { state: job.state, ref: job.ref.sha256, key: id });
+    }
+    if (!entry && (await workerHealth()).pool) {
+      const { job } = await workerCall({ path: '/jobs/' + id }).catch(() => ({}));
+      if (job?.peer === peer && job.id === id)
+        entry = await remember(peer, id, { state: job.state, ref: job.ref.sha256, key: job.key });
+    }
     if (!entry) fail(404, 'Задание не найдено или принадлежит другому отправителю');
     return { owner, entry };
   };
-  const remember = async (peer, id, info) => {
+  let ownerWrites = Promise.resolve();
+  const remember = (peer, id, info) => {
+    const task = ownerWrites.then(() => saveOwner(peer, id, info));
+    ownerWrites = task.catch(() => {});
+    return task;
+  };
+  const saveOwner = async (peer, id, info) => {
     const owner = await readOwner(peer);
     owner.jobs[id] = { ...(owner.jobs[id] ?? {}), ...info, updatedAt: Date.now() };
     await writeOwner(owner);
@@ -253,15 +273,24 @@ export async function serveBridge({
     if (declaration.runner.sha256 !== health.identity.sha256 || declaration.runner.version !== health.identity.version)
       fail(409, 'Нужна другая установленная версия runner');
     // Полноту входов проверяет мост: в CAS worker должны лежать все байты задания.
-    await jobClosure(declaration, store);
+    await jobClosure(declaration, store, { remoteWorld: !!health.pool });
     const owner = await readOwner(peer);
     const open = Object.values(owner.jobs).filter((entry) => !TERMINAL.has(entry.state)).length;
-    if (open >= maxOpenJobs) fail(429, `У отправителя ${peer} уже ${open} незавершённых заданий`);
+    if (open >= maxOpenJobs && !Object.values(owner.jobs).some((entry) => entry.key === key))
+      fail(429, `У отправителя ${peer} уже ${open} незавершённых заданий`);
     const result = await workerCall({
       method: 'POST',
       path: '/jobs',
-      body: { ref, key, note: body?.note ?? '', by: body?.by ?? '' },
+      body: {
+        ref,
+        key,
+        note: body?.note ?? '',
+        by: body?.by ?? '',
+        ...(health.pool ? { peer } : {}),
+        ...(peers[peer].slot === true ? { id: body.id, binding: body.binding } : {}),
+      },
     });
+    if (result.declined) return result;
     await remember(peer, result.job.id, {
       createdAt: Date.now(),
       ref: ref.sha256,
@@ -279,7 +308,7 @@ export async function serveBridge({
     const result = await workerCall({
       method: 'POST',
       path: `/jobs/${id}/retry`,
-      body: { key, note: body?.note ?? '', by: body?.by ?? '' },
+      body: { key, peer, note: body?.note ?? '', by: body?.by ?? '' },
     });
     await remember(peer, result.job.id, {
       createdAt: Date.now(),
@@ -381,6 +410,10 @@ export async function serveBridge({
     return { file: real, size: st.size };
   };
 
+  const visiblePool = (pool, owner) => ({
+    ...pool,
+    nodes: pool.nodes.map(({ slotId, current, ...n }) => ({ ...n, current: owner.jobs[current] ? current : null })),
+  });
   const jobs = async (peer) => {
     const owner = await readOwner(peer);
     const health = await workerCall({ path: '/health' }).catch(() => null);
@@ -398,6 +431,7 @@ export async function serveBridge({
       jobs: list,
       current,
       busy: Boolean(health?.current),
+      ...(health?.pool ? { pool: visiblePool(health.pool, owner) } : {}),
       identity: health?.identity ?? null,
       peer,
     };
@@ -428,6 +462,31 @@ export async function serveBridge({
           error: health.error ?? null,
         });
       }
+      if (url.pathname === '/bridge/pool' && request.method === 'GET')
+        return respond(reply, visiblePool(await workerCall({ path: '/pool' }), await readOwner(peer)));
+      if (url.pathname === '/bridge/pool' && request.method === 'POST' && peers[peer].poolAdmin === true) {
+        const { action, nodeId, revision } = await readJSON(request);
+        if (!['pauseNode', 'resumeNode'].includes(action)) fail(403, 'Недоступное действие');
+        const result = await workerCall({
+          method: 'POST',
+          path: '/control',
+          body: { action, nodeId, revision, actor: peer },
+        });
+        return respond(reply, { revision: result.revision });
+      }
+      if (peers[peer].slot === true && request.method === 'GET') {
+        if (url.pathname === '/bridge/slot') return respond(reply, await workerCall({ path: '/slot' }));
+        const report =
+          /^\/bridge\/(?:reports\/(stand-[a-f0-9-]+)(\/content)?|jobs\/(stand-[a-f0-9-]+)\/artifacts(\/[a-f0-9]{64})?)$/.exec(
+            url.pathname,
+          );
+        if (report) {
+          await ownJob(peer, report[1] ?? report[3]);
+          const path = url.pathname.slice(7) + url.search;
+          if (!report[2] && !report[4]) return respond(reply, await workerCall({ path }));
+          return reply.end(await workerRequestBytes(workerSocket, { path, signal }));
+        }
+      }
       const blob = /^\/bridge\/blobs\/([a-f0-9]{64})$/.exec(url.pathname);
       if (blob) {
         if (request.method === 'GET') return respond(reply, await blobState(blob[1]));
@@ -451,6 +510,15 @@ export async function serveBridge({
       if (action === 'cancel' && request.method === 'POST') return respond(reply, await jobCancel(peer, id));
       if (action === 'retry' && request.method === 'POST')
         return respond(reply, await retry(peer, id, await readJSON(request)));
+      if (action === 'files' && request.method === 'GET') {
+        await ownJob(peer, id);
+        const { job } = await workerCall({ path: '/jobs/' + id });
+        if (job.binding && !job.output && (await workerHealth()).pool) {
+          const path = url.pathname.slice(7) + url.search;
+          if (!tail) return respond(reply, await workerCall({ path }));
+          return reply.end(await workerRequestBytes(workerSocket, { path, signal }));
+        }
+      }
       if (action === 'files' && request.method === 'GET' && !tail) {
         await ownJob(peer, id);
         const output = await jobOutput(id);

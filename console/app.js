@@ -222,7 +222,7 @@ function runSummary(job) {
   const stage = job.stage === 'step-finished' ? 'archive' : job.stage;
   const index = stages.indexOf(stage);
   return `<section class="summary"><div class="line"><h2>${e(job.name)}</h2>${status(job)}</div>
- <div class="line secondary">${code(job.id)}<span>${job.steps[position]?.kind === 'client' ? 'Клиент' : 'Сервер'}</span><span>Шаг ${position + 1} из ${job.steps.length}</span><span>Начало ${time(job.startedAt)}</span></div>
+ ${job.waiting ? '<p>' + e(job.waiting) + '</p>' : ''}<div class="line secondary">${job.nodeId ? '<b>' + e(job.nodeId) + '</b>' : ''}${code(job.id)}<span>${job.steps[position]?.kind === 'client' ? 'Клиент' : 'Сервер'}</span><span>Шаг ${position + 1} из ${job.steps.length}</span><span>Начало ${time(job.startedAt)}</span></div>
  <ol class="stages">${stages.map((name, i) => `<li ${i === index ? 'aria-current="step"' : ''}>${i < index ? icon('check') : '<b></b>'}${stageNames[name]}</li>`).join('')}</ol>
  ${tab === 'overview' ? `<a class="btn primary" href="#live">Открыть сессию ${icon('arrow')}</a>` : action('manage-' + job.id, 'Управление', 'primary')}</section>`;
 }
@@ -232,12 +232,32 @@ function item(job) {
   const priority = snapshot.control?.priority[job.id] ?? 0;
   return `<button class="item" data-action="${done ? 'result' : 'manage'}-${job.id}" ${selected === job.id && tab === 'history' ? 'aria-current="true"' : ''}>
  ${done ? '' : `<span class="tile">${icon(kind === 'client' ? 'client' : 'server')}</span>`}
- <span class="name">${e(job.name)}<small>${done ? day(job.createdAt) + ' ' + time(job.finishedAt) : '№ ' + job.number + ' · ' + (kind === 'client' ? 'Клиент' : 'Сервер')} · ${e(short(job.id))}${job.dev ? ' · #' + job.dev : ''}</small></span>
+ <span class="name">${e(job.name)}<small>${done ? day(job.createdAt) + ' ' + time(job.finishedAt) : '№ ' + job.number + ' · ' + (kind === 'client' ? 'Клиент' : 'Сервер')} · ${e(short(job.id))}${job.dev ? ' · #' + job.dev : ''}${job.nodeId ? ' · ' + e(job.nodeId) : ''}</small>${job.waiting ? '<small class="waiting">' + e(job.waiting) + '</small>' : ''}</span>
  ${done ? status(job) : `<span class="muted">${priority === 0 ? 'Ожидает' : priority > 0 ? 'Высокий' : 'Низкий'}</span>`}${icon('right')}</button>`;
 }
 const recent = () => [...cache.values()].filter(terminal).sort((a, b) => b.number - a.number);
 function rows(jobs, empty) {
   return jobs.length ? jobs.map(item).join('') : `<p class="empty">${empty}</p>`;
+}
+let liveId;
+function currentId() {
+  return snapshot?.pool?.nodes.some((n) => n.current && n.current === liveId) ? liveId : snapshot?.current;
+}
+function poolPanel() {
+  if (!snapshot.pool) return '';
+  return `<section class="pool" aria-label="Пул исполнителей">${snapshot.pool.nodes
+    .map((node, i) => {
+      const label = ['home-server', 'Windows', 'Mac'][i];
+      const available = node.online && !node.reason;
+      return `<article><div class="row"><h2>${i + 1} · ${label}</h2><small>${node.online ? time(node.observedAt) : node.configured === false ? 'Отключён' : 'Нет связи'}</small></div>
+   <strong class="${available ? 'ready' : ''}">${e(node.configured === false && node.nodeId === 'windows' ? 'Для подключения нужны WSL2, systemd, лимиты и проверка слота' : (node.reason ?? 'Свободен'))}</strong>
+   <small>${node.online ? e(`CPU ${node.cpu ?? '—'}% · доступно ${node.freeMiB} МиБ · резерв ${node.reserveMiB} МиБ`) : 'Нет свежих данных о ресурсах'}</small>
+   <small>${node.online ? e(`JVM до ${node.memoryMiB} МиБ · CPU до ${node.cpuQuota}% · ${node.profiles.join(', ')}`) : 'Выдача недоступна'}</small>
+   ${node.online ? '<small>' + e(node.platform + ' / ' + node.arch + ' · Java ' + node.java.join(', ') + ' · диск ' + Math.floor(node.freeDiskMiB / 1024) + ' ГиБ') + '</small>' : ''}
+   <div class="tools">${node.current ? action('session-' + node.current, e(short(node.current)) + ' ' + icon('arrow')) : ''}
+   ${node.configured !== false && user.role === 'admin' ? action('node-' + node.nodeId, node.paused ? 'Возобновить' : 'Пауза', 'quiet') : ''}</div></article>`;
+    })
+    .join('')}</section>`;
 }
 function overview() {
   const control = snapshot.control;
@@ -253,20 +273,21 @@ function overview() {
   const lease = control?.lease;
   return (
     heading('Обзор стенда') +
-    runSummary(cache.get(snapshot.current)) +
-    metrics() +
+    runSummary(cache.get(currentId())) +
+    (snapshot.pool ? poolPanel() : metrics()) +
     `
  <div class="columns"><section><div class="row panel-title"><h2>${icon('queue')}Очередь <small>${jobs.length}</small></h2>${action('filter', icon('filter') + ' Фильтр', 'quiet')}</div>
  ${rows(jobs, queueType === 'all' ? 'Нет ожидающих испытаний' : 'Нет совпадений')}
  <div class="foot">${control?.paused ? 'Пауза выдачи' : 'По приоритету и времени'}${action('dispatch', 'Управление', 'quiet')}</div></section>
  <section><div class="row panel-title"><h2>${icon('history')}Последние результаты</h2><a href="#history">Все ${icon('right')}</a></div>
  ${rows(recent().slice(0, 3), 'Завершённых испытаний пока нет')}</section></div>
- <button class="window" data-action="lease">${icon('calendar')}Окна приёмки <span>${lease ? e(lease.actor) + ' до ' + time(lease.until) : control ? 'Нет резерва' : 'Недоступно'}</span>${icon('right')}</button>`
+ ${snapshot.pool ? '' : `<button class="window" data-action="lease">${icon('calendar')}Окна приёмки <span>${lease ? e(lease.actor) + ' до ' + time(lease.until) : control ? 'Нет резерва' : 'Недоступно'}</span>${icon('right')}</button>`}`
   );
 }
 function passport(job) {
   return (
     details('Задание', code(job.id)) +
+    (job.nodeId ? details('Узел', e(job.nodeId)) : '') +
     details('Декларация', code(job.ref)) +
     (job.pack
       ? details('Снимок', code(job.pack)) +
@@ -290,7 +311,7 @@ function passport(job) {
   );
 }
 function live() {
-  const job = cache.get(snapshot.current);
+  const job = cache.get(currentId());
   if (!job)
     return (
       heading('Живая сессия') +
@@ -451,14 +472,14 @@ function render() {
 async function refreshDetails() {
   loading = true;
   try {
-    const ids = tab === 'history' ? [selected, comparison] : [snapshot.current];
+    const ids = tab === 'history' ? [selected, comparison] : [currentId()];
     for (const id of ids) {
       if (!id) continue;
       const job = cache.get(id);
       if (!job?.checks || !terminal(job) || (job.missingReport && Date.now() - Date.parse(job.finishedAt) < 30000))
         await load(id);
     }
-    if (tab === 'live' && snapshot?.current && cache.get(snapshot.current)) await loadLog(cache.get(snapshot.current));
+    if (tab === 'live' && snapshot?.current && cache.get(currentId())) await loadLog(cache.get(currentId()));
     if (!modal.open && !main.contains(document.activeElement)) render();
     else if (tab === 'history' && $('#result') && !$('#result').contains(document.activeElement))
       $('#result').innerHTML = resultPanel(cache.get(selected));
@@ -481,7 +502,10 @@ function selectJob(id) {
 function controls(job) {
   const enabled = user.role !== 'viewer' && !stale;
   const reserve =
-    snapshot.control && !snapshot.control.lease && snapshot.profiles.some((p) => p.ref === job.ref && p.window);
+    !snapshot.pool &&
+    snapshot.control &&
+    !snapshot.control.lease &&
+    snapshot.profiles.some((p) => p.ref === job.ref && p.window);
   return `${passport(job)}<div class="tools">
  ${enabled && !terminal(job) ? action('cancel', job.state === 'running' ? 'Остановить испытание' : 'Отменить', 'danger') : ''}
  ${enabled && terminal(job) && job.profile && (job.state === 'cancelled' || job.state === 'error' || job.verdict === 'failed') ? action('retry', 'Повторить с новым ID') : ''}
@@ -603,6 +627,19 @@ async function click(button) {
     button.textContent = 'Скопировано';
     return;
   }
+  if (key.startsWith('session-')) {
+    liveId = key.slice(8);
+    location.hash = 'live';
+    return render();
+  }
+  if (key.startsWith('node-')) {
+    const node = snapshot.pool.nodes.find((n) => n.nodeId === key.slice(5));
+    return confirmAction(
+      { action: node.paused ? 'resumeNode' : 'pauseNode', nodeId: node.nodeId, revision },
+      button.textContent + ' · ' + node.nodeId,
+      'Меняется только выдача новых заданий. Текущая сессия продолжится.',
+    );
+  }
   if (key === 'dispatch') return show('Управление очередью', dispatchPanel());
   if (key === 'filter')
     return show(
@@ -655,6 +692,14 @@ async function click(button) {
       cache.get(selected).files.find((file) => file.id === key.slice(5)),
     );
   if (key === 'retention') {
+    if (snapshot.pool)
+      return show(
+        'Хранение',
+        '<p>План хранения применяется только на самом узле. Уникальные миры и квитанции сохраняются.</p>' +
+          snapshot.pool.nodes
+            .map((n) => details(n.nodeId, n.retentionDays ? n.retentionDays + ' дн.' : 'нет данных'))
+            .join(''),
+      );
     let body =
       '<p>Уникальные миры, исходные результаты и квитанции сохраняются. После сверки SHA одинаковые копии журналов можно объединить.</p>';
     if (control && user.role === 'admin') {

@@ -16,6 +16,8 @@ const actions = {
   priority: ['id', 'priority', 'revision'],
   pause: ['revision'],
   resume: ['revision'],
+  pauseNode: ['revision', 'nodeId'],
+  resumeNode: ['revision', 'nodeId'],
   reserve: ['revision', 'id', 'client', 'minutes'],
   open: ['revision', 'lease'],
   checkpoint: ['revision', 'lease'],
@@ -260,6 +262,7 @@ export async function startConsole(config) {
         operation = body.action;
         subject = JSON.stringify({
           hash: digest(body),
+          nodeId: ['home-server', 'windows', 'mac'].includes(body.nodeId) ? body.nodeId : undefined,
           ...Object.fromEntries(
             ['id', 'ref', 'revision', 'priority', 'lease', 'minutes', 'confirm']
               .filter(

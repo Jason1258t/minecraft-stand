@@ -131,7 +131,11 @@ test('Консоль и CLI используют одну очередь, сох
   assert.equal((await api('validate?ref=' + ref.sha256)).status, 200);
   assert.equal((await action({ action: 'pause', revision: 0 })).status, 200);
   const key = randomUUID();
-  const [first, duplicate] = await Promise.all([action(submit, 1, key), action(submit, 1, key)]);
+  // Порядок прихода двух запросов не определён. Оба ответа об успехе обязаны назвать один ID.
+  const [first, duplicate] = (await Promise.all([action(submit, 1, key), action(submit, 1, key)])).sort(
+    (a, b) => a.status - b.status,
+  );
+  if (duplicate.status === 200) assert.equal(duplicate.data.id, first.data.id);
   assert.ok([200, 503].includes(duplicate.status));
   assert.equal(first.status, 200);
   const { id } = first.data;

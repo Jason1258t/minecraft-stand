@@ -16,6 +16,7 @@ export async function installedIdentity(root = path.dirname(fileURLToPath(import
       else if (
         st.isFile() &&
         (['console/index.html', 'console/app.js', 'console/style.css'].includes(rel) ||
+          name === 'windows-host.ps1' ||
           name.endsWith('.mjs') ||
           name.endsWith('.java') ||
           rel === 'package.json')

@@ -17,7 +17,7 @@ export const jvmBackend = {
     if ([...step.launch.args, ...(step.launch.jvmArgs ?? [])].some((arg) => /^-Xm[xs]/.test(arg)))
       throw new Error('Размер heap задаётся resources.memoryMiB, не флагами launch');
   },
-  async run({ step, game, java, output, signal, scenario, resources, launchExtra: ADAPTER_ARGS = [] }) {
+  async run({ step, game, java, output, signal, scenario, resources, worker, launchExtra: ADAPTER_ARGS = [] }) {
     const executable = path.join(java, relativeFile(step.launch.java ?? 'bin/java'));
     if (!(await fs.lstat(executable)).isFile()) throw new Error('Нет закреплённого исполняемого файла Java');
     const replacements = { game, java, memoryMiB: String(resources.memoryMiB) };
@@ -42,6 +42,7 @@ export const jvmBackend = {
     }
     await fs.mkdir(path.join(game, '.home'), { recursive: true });
     return runProcess({
+      slot: worker?.slot,
       executable,
       args: [
         `-Xmx${resources.memoryMiB}M`,

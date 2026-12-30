@@ -31,6 +31,10 @@ export function changeControl(current, jobs, command) {
   const now = Date.now();
   if (action === 'pause' || action === 'resume') {
     next.paused = action === 'pause';
+  } else if (action === 'pauseNode' || action === 'resumeNode') {
+    next.nodes ??= {};
+    next.nodes[command.nodeId] = action === 'pauseNode';
+    next.lastNodeChange = { actor, nodeId: command.nodeId, action, at: now };
   } else if (action === 'priority') {
     if (job?.state !== 'queued' || ![-1, 0, 1].includes(command.priority))
       throw new Error('Нужны ожидающее задание и приоритет');
