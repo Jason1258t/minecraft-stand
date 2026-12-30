@@ -240,6 +240,14 @@ export const minecraftClientBackend = {
     const defaults = { onboardAccessibility: 'false', tutorialStep: 'none', pauseOnLostFocus: 'false', narrator: '0' };
     for (const [key, value] of Object.entries(defaults)) if (!options.has(key)) options.set(key, value);
     for (const [key, value] of Object.entries(step.client.options ?? {})) options.set(key, String(value));
+    if (profile?.shortcut !== undefined) {
+      if (typeof profile.shortcut !== 'string' || !/^key[.][a-z0-9_.-]{1,80}$/.test(profile.shortcut))
+        invalid('Неверное имя клавиши');
+      for (const [k, v] of options)
+        if (k.startsWith('key_') && v.split(':')[0] === 'key.keyboard.f9' && k !== 'key_' + profile.shortcut)
+          invalid('Клавиша F9 занята');
+      options.set('key_' + profile.shortcut, 'key.keyboard.f9');
+    }
     await writeKeyValue(file, options, ':');
     if (step.client.quickPlay) {
       const level = await fs.lstat(path.join(game, 'saves', CLIENT_WORLD, 'level.dat')).catch(() => null);
@@ -259,6 +267,18 @@ export const minecraftClientBackend = {
         if (matches.length !== 1 || i < 0 || launch.game[i + 1] !== expected)
           invalid('Аргументы клиента не совпадают с профилем');
       }
+    }
+    if (profile?.loopbackPort !== undefined) {
+      const port = profile.loopbackPort;
+      if (
+        !Number.isInteger(port) ||
+        port < 1024 ||
+        port > 65535 ||
+        step.client.quickPlay ||
+        launch.game.some((v) => /^--(quickPlay|server|port)/i.test(v))
+      )
+        invalid('Нужен единственный закреплённый локальный сервер');
+      launch.game.push('--quickPlayMultiplayer', '127.0.0.1:' + port);
     }
     if (launch.missing.length)
       throw new Error(`В закреплённых деревьях нет библиотек: ${launch.missing.slice(0, 5).join(', ')}`);

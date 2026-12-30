@@ -61,7 +61,24 @@ async function existing(file) {
   }
 }
 
-export async function serveQueue({ root, worker, socket = path.join(root, 'worker.sock'), signal }) {
+export async function serveQueue({
+  root,
+  worker,
+  socket = path.join(root, 'worker.sock'),
+  signal,
+  clientOwner,
+  acquireSlot,
+}) {
+  // Точка запуска задаётся локальным владельцем службы, никогда не декларацией задания.
+  if (clientOwner) {
+    if (
+      !/^[a-f0-9]{64}$/.test(clientOwner.ref) ||
+      !path.isAbsolute(clientOwner.entry) ||
+      typeof acquireSlot !== 'function'
+    )
+      throw new Error('Нет привязки исполнителя и слота');
+    clientOwner = Object.freeze({ ref: clientOwner.ref, entry: clientOwner.entry });
+  }
   root = path.resolve(root);
   socket = path.resolve(socket);
   if (Buffer.byteLength(socket) > 100) throw new Error('Путь Unix socket должен быть короче 101 байта');
@@ -144,20 +161,22 @@ export async function serveQueue({ root, worker, socket = path.join(root, 'worke
     new Promise((resolve) => {
       const child = spawn(
         process.execPath,
-        [
-          CLI,
-          'run',
-          job.ref.sha256,
-          '--store',
-          store.root,
-          '--work',
-          path.join(dir(job.id), 'work'),
-          '--out',
-          path.join(dir(job.id), 'results'),
-          '--worker',
-          path.join(root, 'worker.json'),
-          '--watch-stdin',
-        ],
+        job.privateClient
+          ? [clientOwner.entry, root, job.id]
+          : [
+              CLI,
+              'run',
+              job.ref.sha256,
+              '--store',
+              store.root,
+              '--work',
+              path.join(dir(job.id), 'work'),
+              '--out',
+              path.join(dir(job.id), 'results'),
+              '--worker',
+              path.join(root, 'worker.json'),
+              '--watch-stdin',
+            ],
         { stdio: ['pipe', 'pipe', 'pipe'] },
       );
       active = { job, child };
@@ -272,7 +291,21 @@ export async function serveQueue({ root, worker, socket = path.join(root, 'worke
         return next;
       });
       if (!job) return;
-      const outcome = await childRun(job);
+      // Не держим serial в ожидании open. Закрытое задание после перезапуска не уходит в обычный CLI.
+      let outcome, release;
+      try {
+        if (Boolean(job.privateClient) !== (clientOwner?.ref === job.ref.sha256))
+          throw new Error('Изменилась привязка клиента');
+        if (acquireSlot) {
+          release = acquireSlot(job.id);
+          if (typeof release !== 'function') throw new Error('Не получен эксклюзивный слот');
+        }
+        outcome = await childRun(job);
+      } catch (error) {
+        outcome = { error: error.message };
+      } finally {
+        release?.();
+      }
       await serial(async () => {
         if (outcome.result?.result && outcome.result.output) {
           recordOutput(job, outcome.result.result.runId);
@@ -339,7 +372,17 @@ export async function serveQueue({ root, worker, socket = path.join(root, 'worke
       if (declaration.runner.sha256 !== identity.sha256 || declaration.runner.version !== identity.version)
         throw new Error('Нужна другая установленная версия runner');
       await jobClosure(declaration, store);
+      const privateClient = clientOwner?.ref === ref.sha256;
+      if (
+        privateClient &&
+        (retryOf ||
+          declaration.steps.length !== 1 ||
+          declaration.steps[0].backend !== 'minecraft-client' ||
+          [...jobs.values()].some((j) => j.ref.sha256 === ref.sha256))
+      )
+        throw new Error('Нужен новый согласованный профиль одного клиента');
       const job = {
+        ...(privateClient ? { privateClient: true } : {}),
         schemaVersion: 1,
         worker: identity,
         id: `stand-${randomUUID()}`,

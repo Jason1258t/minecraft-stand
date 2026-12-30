@@ -272,6 +272,13 @@ test('Профиль клиента проверяется до дисплея, 
   await prepare({});
   assert.equal(fs.readFileSync(marker, 'utf8'), 'fixture');
   assert.deepEqual(context.state.launch.game, ['--username', profile.player, '--uuid', profile.uuid]);
+  await assert.rejects(prepare({ prepareClient: () => ({ ...profile, loopbackPort: 22 }) }));
+  version(['--quickPlayMultiplayer', 'other']);
+  await assert.rejects(prepare({ prepareClient: () => ({ ...profile, loopbackPort: 24500 }) }));
+  version([]);
+  await prepare({ prepareClient: () => ({ ...profile, loopbackPort: 24500, shortcut: 'key.fixture.book' }) });
+  assert.deepEqual(context.state.launch.game.slice(-2), ['--quickPlayMultiplayer', '127.0.0.1:24500']);
+  assert.match(fs.readFileSync(path.join(game, 'options.txt'), 'utf8'), /^key_key.fixture.book:key.keyboard.f9$/m);
   await prepare({ prepareClient: undefined });
   assert.equal(context.state.launch.game[1], 'StandTest');
 });
