@@ -868,3 +868,86 @@ button:disabled {
     display: block;
   }
 }
+body:has(.login) .bar {
+  display: flex;
+}
+.login {
+  max-width: 420px;
+  margin: 12vh auto;
+}
+.login h1 {
+  font-size: 23px;
+}
+label {
+  display: grid;
+  gap: 8px;
+  margin: 16px 0;
+}
+input,
+select {
+  min-width: 0;
+  max-width: 100%;
+}
+.filters {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+.filters input[type='search'] {
+  grid-column: span 2;
+}
+.filters select:last-child {
+  grid-column: span 2;
+}
+.pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 22px;
+}
+.empty {
+  padding: 10px 22px;
+}
+.name,
+h2,
+.detail,
+dialog {
+  overflow-wrap: anywhere;
+}
+dialog img {
+  max-width: 100%;
+  height: auto;
+}
+#rows {
+  max-height: 62vh;
+  overflow: auto;
+}
+.btn:focus-visible,
+input:focus-visible,
+select:focus-visible {
+  outline: 2px solid currentColor;
+}
+@media (max-width: 760px) {
+  .summary .stages:has(li:nth-child(6)) {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 10px 4px;
+  }
+  .summary .stages:has(li:nth-child(6)) li:before {
+    display: none;
+  }
+  .pair {
+    grid-template-columns: 1fr;
+  }
+  .panel-title:has(select) {
+    padding-block: 10px;
+  }
+  .panel-title select {
+    max-width: 45%;
+  }
+  .panel-title:has(select) h2 {
+    width: 100%;
+  }
+  .filters {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+}
