@@ -106,6 +106,8 @@ test('Общая очередь, параллельные слоты, пауза
   );
   const tokenFile = root + '/token';
   await fs.writeFile(tokenFile, randomUUID());
+  let duringUpload = false,
+    observedUpload = false;
   let connected = false;
   for (const nodeId of ['mac', 'windows', 'home-server']) {
     const slotId = randomUUID(),
@@ -113,6 +115,12 @@ test('Общая очередь, параллельные слоты, пауза
     nodes.push({ nodeId, slotId, target });
     const server = createServer(async (req, res) => {
       const send = (v) => res.end(JSON.stringify(v));
+      if (nodeId === 'home-server' && req.url === '/bridge/slot' && duringUpload) observedUpload = true;
+      if (nodeId === 'home-server' && req.url.startsWith('/bridge/blobs/') && !observedUpload && !duringUpload) {
+        duringUpload = true;
+        await delay(2400);
+        duringUpload = false;
+      }
       if (req.url === '/bridge/slot')
         return send({ ...defaults, nodeId, slotId, identity, refs: [ref.sha256], observedAt: Date.now() });
       if (req.url.startsWith('/bridge/blobs/'))
@@ -165,6 +173,7 @@ test('Общая очередь, параллельные слоты, пауза
   assert.equal(posted.length, 0);
   await call('/control', { action: 'resume', actor: 'admin', revision: 2 });
   await until(() => posted.length === 2);
+  assert.ok(observedUpload);
   assert.equal(results.get(a.id).binding.nodeId, 'home-server');
   assert.equal(results.get(b.id).binding.nodeId, 'mac');
   const { job: c } = await post('three');

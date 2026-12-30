@@ -231,9 +231,10 @@ export function createPool({ nodes, jobs, identity, dispatcher, store, control, 
   async function tick() {
     await Promise.all(
       registry
-        .filter((n) => n.target && !preparing.has(n.nodeId))
+        .filter((n) => n.target)
         .map(async (node) => {
-          const job = current(node.nodeId);
+          // Доставка большого CAS не должна останавливать измерения CPU и свежесть слота.
+          const job = preparing.has(node.nodeId) ? null : current(node.nodeId);
           try {
             await probe(node);
             if (job) {
