@@ -48,6 +48,12 @@ function summary(job) {
     id,
     number,
     name: clean(name),
+    nodeId: job.binding?.nodeId,
+    waiting: job.uncertain
+      ? 'Исход неизвестен. Идёт сверка на закреплённом узле'
+      : !job.finishedAt
+        ? clean(job.waiting)
+        : null,
     state,
     createdAt,
     startedAt,
@@ -125,11 +131,13 @@ export function operations(config) {
       previous = current;
     }
     const jobs = page.jobs.map(summary);
-    if (info.current && !jobs.some((j) => j.id === info.current)) jobs.push(summary(await get(info.current)));
+    for (const id of [info.current, ...(info.pool?.nodes ?? []).map((n) => n.current)])
+      if (id && !jobs.some((j) => j.id === id)) jobs.push(summary(await get(id)));
     for (const job of jobs) job.profile = profileFor(job.ref)?.name;
     return {
       jobs,
       current: info.current,
+      pool: info.pool,
       nextBefore: page.nextBefore,
       control,
       identity: info.identity,
@@ -274,6 +282,7 @@ export function operations(config) {
     requireThat(
       job.steps.some((item) => item.id === step) && ['latest', 'stdout', 'stderr', 'events'].includes(stream),
     );
+    if (job.uncertain) return { available: false, seq: job.seq, lines: [], cursor: null };
     const view = await call(`/jobs/${id}/log?` + new URLSearchParams({ step, stream, tail: '250' }));
     const lines = view.lines.map(clean);
     const cursor = digest([job.runId ?? id, step, stream, lines]);
@@ -348,7 +357,8 @@ export function operations(config) {
       });
     }
     const { lease } = await call('/control');
-    if (['pause', 'resume', 'priority'].includes(action)) requireThat(admin, 'Нужна роль администратора', 403);
+    if (['pause', 'resume', 'priority', 'pauseNode', 'resumeNode'].includes(action))
+      requireThat(admin, 'Нужна роль администратора', 403);
     if (action === 'reserve') {
       const job = await get(id);
       const profile = profileFor(job.ref.sha256);

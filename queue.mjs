@@ -10,6 +10,8 @@ import { fileURLToPath } from 'node:url';
 import { ArtifactStore } from './store.mjs';
 import { handleArtifacts } from './control-v1.mjs';
 import { planRetention } from './retention.mjs';
+import { createPool } from './pool.mjs';
+import { makeSlot, reason, requirements, order } from './slot.mjs';
 import { changeControl, nextJob, orderedQueue } from './dispatch.mjs';
 import { jobClosure } from './bundle.mjs';
 import { checkJob } from './job.mjs';
@@ -38,6 +40,12 @@ async function saveJSON(file, value) {
   }
   try {
     await fs.rename(tmp, file);
+    const parent = await fs.open(path.dirname(file), 'r');
+    try {
+      await parent.sync();
+    } finally {
+      await parent.close();
+    }
   } finally {
     await fs.rm(tmp, { force: true });
   }
@@ -83,7 +91,7 @@ export async function serveQueue({ root, worker, socket = path.join(root, 'worke
   let control = (await existing(controlFile))
     ? await readJSON(controlFile)
     : { revision: 0, paused: false, priority: {}, lease: null };
-  let leaseTimer;
+  let leaseTimer, admissionTimer;
   const jobs = new Map(),
     keys = new Map();
   const changes = new EventEmitter();
@@ -128,6 +136,29 @@ export async function serveQueue({ root, worker, socket = path.join(root, 'worke
     reply.writeHead(200, headers);
     reply.end(bytes);
   };
+  if (worker.pool && worker.slot) throw new Error('Выберите одну роль очереди');
+  const slot = worker.slot ? await makeSlot(root, worker) : null;
+  const slotInfo = async () => ({
+    ...(await slot(
+      [...jobs.values()].some((j) => !TERMINAL.has(j.state)),
+      control.paused || !!control.lease || stopping,
+    )),
+    identity,
+  });
+  const pool = worker.pool
+    ? createPool({
+        nodes: worker.pool.nodes,
+        jobs,
+        identity,
+        store,
+        control: () => control,
+        serial,
+        persist,
+        notify,
+        stopping: () => stopping,
+      })
+    : null;
+  const current = () => pool?.running()[0]?.id ?? active?.job.id ?? null;
   const view = async (job, since = 0) => ({
     job: { ...job },
     events: (job.events ?? []).filter((e) => e.seq > since),
@@ -265,7 +296,20 @@ export async function serveQueue({ root, worker, socket = path.join(root, 'worke
       const job = await serial(async () => {
         const next = nextJob(jobs, control);
         if (!next) return null;
-        const patch = { state: 'running', startedAt: now() };
+        if (slot) {
+          const info = await slotInfo().catch(() => null);
+          if (!info) {
+            next.waiting = 'Нет свежего сигнала';
+            return null;
+          }
+          const need = requirements(checkJob(await store.json(next.ref)), next.ref);
+          const denied = reason({ ...info, busy: false }, need);
+          if (denied) {
+            next.waiting = denied;
+            return null;
+          }
+        }
+        const patch = { state: 'running', startedAt: now(), ...(slot ? { waiting: null } : {}) };
         await persist({ ...next, ...patch });
         Object.assign(next, patch);
         notify();
@@ -300,7 +344,9 @@ export async function serveQueue({ root, worker, socket = path.join(root, 'worke
     }
   };
   const kick = () => {
+    if (pool) return pool.kick();
     if (pumping || stopping) return;
+    clearTimeout(admissionTimer);
     pumping = pump()
       .catch((error) => {
         stopping = true;
@@ -310,7 +356,10 @@ export async function serveQueue({ root, worker, socket = path.join(root, 'worke
       })
       .finally(() => {
         pumping = null;
-        if (!stopping && nextJob(jobs, control)) kick();
+        if (!stopping && nextJob(jobs, control)) {
+          if (slot) admissionTimer = setTimeout(kick, 1500);
+          else kick();
+        }
       });
   };
   const submit = async (spec, retryOf = null) =>
@@ -318,8 +367,11 @@ export async function serveQueue({ root, worker, socket = path.join(root, 'worke
       if (stopping) throw new Error('Worker останавливается');
       if (typeof spec.key !== 'string' || !spec.key.trim() || spec.key.length > 200)
         throw new Error('Нужен ключ запроса длиной 1…200 символов');
+      if (slot && (retryOf || !QUEUE_ID.test(spec.id) || spec.key !== spec.id))
+        throw new Error('Слот принимает только выдачу диспетчера');
       const ref = retryOf ? get(retryOf).ref : spec.ref;
       const requestHash = digest({
+        ...(pool ? { peer: spec.peer ?? null } : {}),
         ref,
         retryOf,
         note: String(spec.note ?? '').slice(0, 300),
@@ -335,14 +387,31 @@ export async function serveQueue({ root, worker, socket = path.join(root, 'worke
         (!TERMINAL.has(get(retryOf).state) || (get(retryOf).state === 'done' && get(retryOf).verdict === 'passed'))
       )
         throw new Error('Повтор разрешён только для окончательно проваленного или отменённого задания');
+      if (pool && retryOf && [...jobs.values()].some((j) => j.retryOf === retryOf))
+        throw new Error('Повтор уже выдан. Сверьте дочернее задание');
       const declaration = checkJob(await store.json(ref));
       if (declaration.runner.sha256 !== identity.sha256 || declaration.runner.version !== identity.version)
         throw new Error('Нужна другая установленная версия runner');
       await jobClosure(declaration, store);
+      const need = pool || slot ? requirements(declaration, ref) : null;
+      if (slot) {
+        const info = await slotInfo();
+        if (
+          spec.binding?.nodeId !== info.nodeId ||
+          spec.binding.slotId !== info.slotId ||
+          spec.binding.identity?.sha256 !== identity.sha256 ||
+          spec.binding.ref !== ref.sha256 ||
+          jobs.has(spec.id)
+        )
+          throw new Error('Слот или задание изменилось');
+        const declined = reason(info, need);
+        if (declined) return { declined };
+      }
       const job = {
+        ...(pool ? { need, peer: spec.peer ?? null } : slot ? { binding: spec.binding } : {}),
         schemaVersion: 1,
         worker: identity,
-        id: `stand-${randomUUID()}`,
+        id: slot ? spec.id : `stand-${randomUUID()}`,
         number: ++lastNumber,
         name: declaration.id,
         ref,
@@ -579,17 +648,36 @@ export async function serveQueue({ root, worker, socket = path.join(root, 'worke
           process: processIdentity(),
           ready,
           stopping,
-          current: active?.job.id ?? null,
+          current: current(),
+          ...(pool ? { pool: pool.snapshot() } : {}),
         });
       if (!ready) throw new Error('Worker ещё инициализируется');
+      if (slot && url.pathname === '/slot' && request.method === 'GET') return response(reply, await slotInfo());
+      if (pool && url.pathname === '/pool' && request.method === 'GET') return response(reply, pool.snapshot());
+      if (pool && request.method === 'GET') {
+        const proxy =
+          /^\/(?:jobs\/(stand-[a-f0-9-]+)\/(log|artifacts|files)(\/.*)?|reports\/(stand-[a-f0-9-]+)(\/content)?)$/.exec(
+            url.pathname,
+          );
+        if (proxy) {
+          const job = get(proxy[1] ?? proxy[4]);
+          if (!job.binding) throw new Error('Задание ещё не выдано');
+          const bytes = Boolean(proxy[3] || proxy[5]);
+          const result = await pool.read(job, url.pathname + url.search, bytes);
+          return bytes ? raw(reply, result) : response(reply, result);
+        }
+      }
       if (url.pathname === '/retention' && request.method === 'POST') {
         const { days, before, confirm } = await bodyJSON(request);
+        if (slot && days < (worker.slot.retentionDays ?? 30))
+          throw new Error('Не истёк минимальный срок хранения узла');
         const plan = () => planRetention({ reports, jobs, days, before, confirm });
         if (!confirm) return response(reply, await plan());
         return response(
           reply,
           await serial(() => {
-            if (control.lease || active || nextJob(jobs, control)) throw new Error('Слот занят');
+            if (control.lease || active || pool?.running().length || nextJob(jobs, control))
+              throw new Error('Слот занят');
             return plan();
           }),
         );
@@ -602,6 +690,10 @@ export async function serveQueue({ root, worker, socket = path.join(root, 'worke
       if (url.pathname === '/control' && request.method === 'POST') {
         const command = await bodyJSON(request);
         const result = await serial(async () => {
+          if ((pool || slot) && !['priority', 'pause', 'resume', 'pauseNode', 'resumeNode'].includes(command.action))
+            throw new Error('Окна управления доступны только на выделенном исполнителе');
+          if (['pauseNode', 'resumeNode'].includes(command.action) && (!pool || !order.includes(command.nodeId)))
+            throw new Error('Неизвестный узел');
           await setControl(changeControl(control, jobs, command));
           await settleLease();
           kick();
@@ -614,7 +706,8 @@ export async function serveQueue({ root, worker, socket = path.join(root, 'worke
         const list = [...jobs.values()].filter((job) => (job.number ?? 0) < before);
         return response(reply, {
           jobs: list.slice(-100),
-          current: active?.job.id ?? null,
+          current: current(),
+          ...(pool ? { pool: pool.snapshot() } : {}),
           identity,
           nextBefore: list.length > 100 ? list.at(-100).number : null,
         });
@@ -664,10 +757,23 @@ export async function serveQueue({ root, worker, socket = path.join(root, 'worke
   server.keepAliveTimeout = 1000;
   const startup = path.join(root, 'startup.lock');
   await fs.mkdir(startup);
+  let ownsRoot = false;
+  const ownerFile = path.join(root, 'owner.json');
   let listening = false,
     startupHeld = true;
   try {
     await saveJSON(path.join(startup, 'owner.json'), processIdentity());
+    if ((await existing(ownerFile)) && processAlive(await readJSON(ownerFile)))
+      throw new Error('Корень уже обслуживает живой worker');
+    const role = worker.pool ? 'pool' : slot ? 'slot' : 'worker';
+    const roleFile = path.join(root, 'role.json');
+    if (await existing(roleFile)) {
+      if ((await readJSON(roleFile)).role !== role) throw new Error('Для другой роли нужен отдельный корень очереди');
+    } else {
+      if (role !== 'worker' && ((await existing(path.join(root, 'owner.json'))) || (await fs.readdir(jobsRoot)).length))
+        throw new Error('Для пула нужен отдельный корень очереди');
+      await saveJSON(roleFile, { role });
+    }
     await new Promise((resolve, reject) => {
       server.once('error', reject);
       server.listen(socket, resolve);
@@ -692,7 +798,26 @@ export async function serveQueue({ root, worker, socket = path.join(root, 'worke
             }
           }
         }
-      if (job.state === 'running') {
+      if (slot && !TERMINAL.has(job.state)) {
+        const info = await readJSON(path.join(root, 'slot.json'));
+        if (
+          job.binding?.slotId !== info.slotId ||
+          job.binding?.nodeId !== info.nodeId ||
+          job.binding?.identity?.sha256 !== identity.sha256
+        )
+          throw new Error('Нельзя перенести выданное задание на другой слот');
+      }
+      if (pool && !TERMINAL.has(job.state) && job.worker?.sha256 !== identity.sha256)
+        throw new Error('Обновление пула требует завершения очереди');
+      if (Boolean(job.need) !== Boolean(pool) && !TERMINAL.has(job.state))
+        throw new Error('Нельзя менять роль занятой очереди');
+      if (
+        pool &&
+        job.state === 'running' &&
+        (!job.binding || job.binding.ref !== job.ref.sha256 || job.binding.identity?.sha256 !== identity.sha256)
+      )
+        throw new Error('Нет подтверждения привязки к слоту');
+      if (!pool && job.state === 'running') {
         const runnerFile = path.join(dir(id), 'runner.json');
         const owner = (await existing(runnerFile)) ? await readJSON(runnerFile) : null;
         // Без записи runner gate START ещё не мог быть отправлен: JVM не запускалась.
@@ -721,19 +846,27 @@ export async function serveQueue({ root, worker, socket = path.join(root, 'worke
     for (const job of loaded.sort(
       (a, b) => (a.number ?? 0) - (b.number ?? 0) || a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id),
     )) {
+      if (
+        keys.has(job.key) ||
+        (pool && job.state === 'running' && pool.running().some((other) => other.binding.nodeId === job.binding.nodeId))
+      )
+        throw new Error('Найдены противоречивые привязки');
       jobs.set(job.id, job);
       keys.set(job.key, job);
       lastNumber = Math.max(lastNumber, job.number ?? 0);
     }
+    if ((slot || pool) && control.lease) throw new Error('Сначала завершите действующее окно');
+    if (slot) worker.slot.slotId = (await readJSON(path.join(root, 'slot.json'))).slotId;
     await saveJSON(path.join(root, 'worker.json'), worker);
-    await saveJSON(path.join(root, 'owner.json'), processIdentity());
+    await saveJSON(ownerFile, processIdentity());
+    ownsRoot = true;
     await settleLease();
     ready = true;
     await fs.rm(startup, { recursive: true });
     startupHeld = false;
     // Отчёты заданий, завершённых до перезапуска worker, дособираются при старте.
     for (const job of loaded) {
-      if (!TERMINAL.has(job.state)) continue;
+      if (pool || !TERMINAL.has(job.state)) continue;
       await formReport(job).catch((error) => {
         process.stderr.write(`Отчёт ${job.id} не собран: ${error.message}\n`);
       });
@@ -751,10 +884,12 @@ export async function serveQueue({ root, worker, socket = path.join(root, 'worke
       if (signal?.aborted) stop();
       server.once('close', resolve);
     });
+    await pool?.close();
     if (pumping) await pumping;
     await serialWork;
   } finally {
     stopping = true;
+    clearTimeout(admissionTimer);
     clearTimeout(leaseTimer);
     active?.child.stdin.end();
     notify();
@@ -763,6 +898,7 @@ export async function serveQueue({ root, worker, socket = path.join(root, 'worke
       server.closeAllConnections();
       await closed;
     }
+    if (ownsRoot) await saveJSON(ownerFile, { ...processIdentity(), exited: true });
     if (startupHeld) await fs.rm(startup, { recursive: true, force: true });
   }
 }

@@ -174,6 +174,7 @@ export const minecraftServerBackend = {
     checkScenario(context.scenario, { needsReady: false });
     const scenario = context.scenario ?? {};
     return runProcess({
+      slot: context.worker?.slot,
       executable: await javaExecutable(context),
       args: [
         `-Xmx${context.resources.memoryMiB}M`,

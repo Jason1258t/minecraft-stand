@@ -11,7 +11,7 @@ import { installedIdentity } from './identity.mjs';
 import { runJob } from './runner.mjs';
 import { serveQueue, recoverSocket } from './queue.mjs';
 import { workerRequest } from './queue-client.mjs';
-import { submitTarget, waitTarget, pullTarget } from './transport.mjs';
+import { requestTarget, submitTarget, waitTarget, pullTarget } from './transport.mjs';
 import { serveBridge } from './bridge.mjs';
 import { bridgeCheck } from './bridge-client.mjs';
 import { releaseArchive } from './archive.mjs';
@@ -19,7 +19,7 @@ import { openReports } from './reports.mjs';
 import { installStand } from './provision.mjs';
 import { extractReleaseArchive } from './untar.mjs';
 const help =
-  'Команды: identity | archive --out <dir> | unpack <архив.tar.gz> --out <dir> | validate <job.json> | capture <каталог> --store <dir> | freeze <spec.json> --store <dir> | transfer <sha256> --from <dir> --into <dir> | run <sha256> --store <dir> --work <dir> --out <dir> --worker <file> | serve --root <dir> --worker <file> [--socket <path>] | request --socket <path> < request.json | recover --root <dir> [--socket <path>] | submit <sha256> --store <dir> --target <target.json> --key <key> | wait <id> --target <target.json> [--timeout <sec>] [--out <dir>] | reports --root <dir> | report <id> --root <dir> [--out <dir>] | install <манифест.json> [--check] | bridge serve --root <dir> --socket <path> --worker-socket <path> --peers <file> [--mode <octal>] | bridge token | bridge check --target <target.json>';
+  'Команды: pool status|pause|resume --target <target.json> [--node <id> --revision <n>] | identity | archive --out <dir> | unpack <архив.tar.gz> --out <dir> | validate <job.json> | capture <каталог> --store <dir> | freeze <spec.json> --store <dir> | transfer <sha256> --from <dir> --into <dir> | run <sha256> --store <dir> --work <dir> --out <dir> --worker <file> | serve --root <dir> --worker <file> [--socket <path>] | request --socket <path> < request.json | recover --root <dir> [--socket <path>] | submit <sha256> --store <dir> --target <target.json> --key <key> | wait <id> --target <target.json> [--timeout <sec>] [--out <dir>] | reports --root <dir> | report <id> --root <dir> [--out <dir>] | install <манифест.json> [--check] | bridge serve --root <dir> --socket <path> --worker-socket <path> --peers <file> [--mode <octal>] | bridge token | bridge check --target <target.json>';
 /** Подкоманды моста: собственные обязательные и дополнительные ключи. */
 const BRIDGE = {
   serve: { required: ['--root', '--socket', '--worker-socket', '--peers'], allowed: ['--mode'] },
@@ -32,6 +32,7 @@ for (const event of ['SIGINT', 'SIGTERM'])
 try {
   const [command, ...args] = process.argv.slice(2);
   let required = {
+    pool: ['--target'],
     identity: [],
     archive: ['--out'],
     unpack: ['--out'],
@@ -63,6 +64,7 @@ try {
     ...required,
     ...(command === 'bridge' ? BRIDGE[subject].allowed : []),
     ...(['serve', 'recover'].includes(command) ? ['--socket'] : []),
+    ...(command === 'pool' ? ['--node', '--revision'] : []),
     ...(command === 'run' ? ['--watch-stdin'] : []),
     ...(command === 'wait' ? ['--timeout', '--since', '--until', '--out'] : []),
     ...(command === 'report' ? ['--out'] : []),
@@ -104,7 +106,25 @@ try {
   }
   const load = async (file) => JSON.parse(await fs.readFile(file, 'utf8'));
   let result;
-  if (command === 'identity') result = await installedIdentity();
+  if (command === 'pool') {
+    const target = await load(flags['--target']);
+    if (subject === 'status') result = await requestTarget(target, { path: '/pool' });
+    else {
+      if (!['pause', 'resume'].includes(subject) || !flags['--node'] || !flags['--revision']) throw new Error(help);
+      const body = {
+        action: subject + 'Node',
+        nodeId: flags['--node'],
+        revision: Number(flags['--revision']),
+        actor: 'cli',
+      };
+      const response = await requestTarget(target, {
+        path: target.kind === 'bridge' ? '/pool' : '/control',
+        method: 'POST',
+        body,
+      });
+      result = { revision: response.revision };
+    }
+  } else if (command === 'identity') result = await installedIdentity();
   else if (command === 'archive') {
     const result0 = await releaseArchive(path.dirname(path.resolve(process.argv[1])));
     const file = path.resolve(flags['--out'], result0.name);

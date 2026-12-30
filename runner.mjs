@@ -85,6 +85,7 @@ export async function runJob(
     runId,
     job: ref,
     worker: worker.identity ?? identity,
+    ...(worker.slot ? { nodeId: worker.slot.nodeId, slotId: worker.slot.slotId } : {}),
     runner: identity,
     basePack: job.basePack,
     candidate: job.candidate,

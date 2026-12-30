@@ -131,7 +131,10 @@ export function bridgeRequestBytes(socketPath, { path, token, timeoutSeconds = 1
 export function bridgeUpload(socketPath, file, { sha256, size, token, timeoutSeconds = 3600, signal } = {}) {
   if (!Number.isSafeInteger(size) || size < 0) throw new Error('Нужен размер входа');
   return new Promise((resolve, reject) => {
-    const stream = fs.createReadStream(file, { flags: fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW });
+    const stream =
+      typeof file === 'string'
+        ? fs.createReadStream(file, { flags: fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW })
+        : file;
     const request = http.request(
       {
         signal,

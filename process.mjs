@@ -4,6 +4,7 @@ import path from 'node:path';
 import { spawn, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { StringDecoder } from 'node:string_decoder';
+import { watchMac } from './slot.mjs';
 import { recordProcess } from './process-identity.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -19,6 +20,7 @@ export async function runProcess({
   output,
   scenario = {},
   onReady = null,
+  slot = null,
   maxOutputBytes = 64 * 1024 * 1024,
 }) {
   signal?.throwIfAborted();
@@ -35,6 +37,13 @@ export async function runProcess({
   }
   let child;
   try {
+    if (slot)
+      args = [
+        ...args.slice(0, 1),
+        '-Djava.awt.headless=true',
+        '-XX:ActiveProcessorCount=' + Math.max(1, Math.floor(slot.cpuQuota / 100)),
+        ...args.slice(1),
+      ];
     child = spawn(executable, args, {
       cwd,
       env,
@@ -122,9 +131,17 @@ export async function runProcess({
       later(() => kill('SIGKILL'), (scenario.stopGraceSeconds ?? 5) * 1000);
     });
   };
+  let unwatch;
   try {
     if (!Number.isSafeInteger(child.pid)) throw new Error('Не удалось создать процесс');
-    recordProcess(path.join(output, 'process.json'), child.pid);
+    const owner = recordProcess(path.join(output, 'process.json'), child.pid);
+    if (slot && process.platform === 'darwin')
+      unwatch = watchMac(owner, slot, (message) => {
+        if (closed) return;
+        failure = message;
+        kill('SIGTERM');
+        later(() => kill('SIGKILL'), 1500);
+      });
   } catch (error) {
     failure = error.message;
     stop();
@@ -205,6 +222,7 @@ export async function runProcess({
     });
     child.on('close', async (code, sig) => {
       closed = true;
+      unwatch?.();
       hookAbort.abort(new DOMException('Процесс завершился', 'AbortError'));
       for (const timer of timers) clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
