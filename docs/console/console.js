@@ -91,19 +91,26 @@ function metrics() {
 function stages() {
   return `<ol class="stages"><li>${icon('check')} Входы</li><li>${icon('check')} Запуск</li><li aria-current="step"><b></b>Перезапуск</li><li><b></b>Итог</li></ol>`;
 }
+function runSummary() {
+  const openSession =
+    page === 'overview' ? `<a class="btn primary" href="#live">Открыть сессию ${icon('arrow')}</a>` : '';
+  return `<section class="summary">
+    <div class="line">
+      <h2>${titles[active.name]}</h2>
+      <span class="status ${stale ? 'warn' : 'good'}">${liveStatus()}</span>
+    </div>
+    <div class="line secondary">
+      ${code(active.id)} <span>Сервер</span> <span>Шаг 2 из 2</span> <span>JVM fixture</span>
+    </div>
+    ${stages()}
+    ${openSession}
+  </section>`;
+}
 function overview() {
   return (
     heading('Обзор стенда') +
-    `<section class="hero">
- <canvas width="450" height="166" aria-hidden="true"></canvas>
- <div class="content">
- <div class="line"><span class="status ${stale ? 'warn' : 'good'}">${liveStatus()}</span> ${code(active.id)}</div>
- <h2>${titles[active.name]}</h2>
- <div class="line secondary">${icon('server')} Сервер <em>·</em> Шаг 2 из 2 <em>·</em> JVM fixture</div>
- ${stages()}
- <a class="btn primary" href="#live">Открыть сессию ${icon('arrow')}</a>
- </div></section>
- ${metrics()}
+    runSummary() +
+    ` ${metrics()}
  <div class="columns">
  <section><div class="row panel-title"><h2>${icon('queue')}Очередь <small>2</small></h2>
  ${action('filter', icon('filter') + ' Фильтр', 'quiet')}</div>
@@ -136,10 +143,8 @@ function resultRow(job, index) {
 function live() {
   return (
     heading('Живая сессия') +
-    `<section class="summary">
- <div class="row"><h2>${titles[active.name]}</h2><span class="status ${stale ? 'warn' : 'good'}">${liveStatus()}</span></div>
- ${stages()}</section>
- <div class="columns wide"><section>
+    runSummary() +
+    `<div class="columns wide"><section>
  <div class="row panel-title"><h2>${icon('terminal')}Журнал сервера</h2><select aria-label="Источник журнала" id="source"><option>latest.log</option><option>События</option></select></div>
  <div class="tools"><input type="search" aria-label="Поиск по журналу" placeholder="Поиск по журналу"><button class="btn" data-action="warn" aria-pressed="false">Предупреждения</button></div>
  <div class="log" tabindex="0" role="region" aria-label="Записи журнала"></div>
@@ -227,10 +232,7 @@ function render() {
   main.innerHTML =
     { overview, live, history: historyPage }[page]() +
     `<footer>Синтетический прогон · 30.12.2026 · МСК <button data-action="about">Источник данных</button></footer>`;
-  if (page === 'overview') {
-    drawValley($('canvas'));
-    queueRows();
-  }
+  if (page === 'overview') queueRows();
   if (page === 'live') {
     updateLog();
     $('input').oninput = updateLog;
@@ -251,7 +253,7 @@ document.addEventListener('click', async (event) => {
   if (key === 'about')
     show(
       'О прототипе',
-      `<p>Запись локального worker 0.13.1 за 30 декабря, ${time(snapshot.date)} МСК. Входы и процессы синтетические. Имена сценариев описывают макет. Minecraft не запускался.</p><p>Занятость CPU, памяти и диска измерена на локальной машине во время записи. В память включён системный кеш. Состояние связи переключается вручную.</p><p>Пейзаж — иллюстрация. Прототип работает без сети.</p>${action('connect', 'Состояние соединения')}`,
+      `<p>Запись локального worker 0.13.1 за 30 декабря, ${time(snapshot.date)} МСК. Входы и процессы синтетические. Имена сценариев описывают макет. Minecraft не запускался.</p><p>Занятость CPU, памяти и диска измерена на локальной машине во время записи. В память включён системный кеш. Состояние связи переключается вручную.</p><p>Прототип работает без сети.</p>${action('connect', 'Состояние соединения')}`,
     );
   if (key === 'connect')
     show(
