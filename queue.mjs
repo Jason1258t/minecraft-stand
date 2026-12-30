@@ -8,6 +8,9 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { ArtifactStore } from './store.mjs';
+import { handleArtifacts } from './control-v1.mjs';
+import { planRetention } from './retention.mjs';
+import { changeControl, nextJob, orderedQueue } from './dispatch.mjs';
 import { jobClosure } from './bundle.mjs';
 import { checkJob } from './job.mjs';
 import { collectReportFiles, openReports } from './reports.mjs';
@@ -76,6 +79,11 @@ export async function serveQueue({ root, worker, socket = path.join(root, 'worke
   const reports = await openReports(root);
   const identity = await installedIdentity();
   worker = { ...worker, identity: { ...identity, protocolVersion: 1 } };
+  const controlFile = path.join(root, 'dispatch.json');
+  let control = (await existing(controlFile))
+    ? await readJSON(controlFile)
+    : { revision: 0, paused: false, priority: {}, lease: null };
+  let leaseTimer;
   const jobs = new Map(),
     keys = new Map();
   const changes = new EventEmitter();
@@ -124,10 +132,7 @@ export async function serveQueue({ root, worker, socket = path.join(root, 'worke
     job: { ...job },
     events: (job.events ?? []).filter((e) => e.seq > since),
     seq: job.seq ?? 0,
-    position:
-      job.state === 'queued'
-        ? [...jobs.values()].filter((j) => j.state === 'queued').findIndex((j) => j.id === job.id) + 1
-        : 0,
+    position: job.state === 'queued' ? orderedQueue(jobs, control).findIndex((j) => j.id === job.id) + 1 : 0,
   });
   const recordOutput = (job, runId) => {
     if (typeof runId !== 'string' || !runId.startsWith(`${job.name}-`) || /[/\\]/.test(runId) || runId.includes('..'))
@@ -258,7 +263,7 @@ export async function serveQueue({ root, worker, socket = path.join(root, 'worke
   const pump = async () => {
     while (!stopping) {
       const job = await serial(async () => {
-        const next = [...jobs.values()].find((j) => j.state === 'queued');
+        const next = nextJob(jobs, control);
         if (!next) return null;
         const patch = { state: 'running', startedAt: now() };
         await persist({ ...next, ...patch });
@@ -285,6 +290,7 @@ export async function serveQueue({ root, worker, socket = path.join(root, 'worke
         await persist({ ...job, ...patch });
         Object.assign(job, patch);
         active = null;
+        await settleLease();
         notify();
       });
       // Отчёт собирается вне serial: копирование файлов не задерживает управление очередью.
@@ -304,7 +310,7 @@ export async function serveQueue({ root, worker, socket = path.join(root, 'worke
       })
       .finally(() => {
         pumping = null;
-        if (!stopping && [...jobs.values()].some((j) => j.state === 'queued')) kick();
+        if (!stopping && nextJob(jobs, control)) kick();
       });
   };
   const submit = async (spec, retryOf = null) =>
@@ -359,22 +365,64 @@ export async function serveQueue({ root, worker, socket = path.join(root, 'worke
       notify();
       return view(job);
     });
+  const cancelJob = async (id) => {
+    const job = get(id);
+    if (TERMINAL.has(job.state)) return view(job);
+    const patch = {
+      cancelRequested: true,
+      ...(job.state === 'queued'
+        ? { state: 'cancelled', verdict: 'failed', error: 'Отменено до запуска', finishedAt: now() }
+        : {}),
+    };
+    await persist({ ...job, ...patch });
+    Object.assign(job, patch);
+    if (active?.job.id === id) active.child.stdin.end();
+    notify();
+    return view(job);
+  };
   const cancel = (id) =>
     serial(async () => {
-      const job = get(id);
-      if (TERMINAL.has(job.state)) return view(job);
-      const patch = {
-        cancelRequested: true,
-        ...(job.state === 'queued'
-          ? { state: 'cancelled', verdict: 'failed', error: 'Отменено до запуска', finishedAt: now() }
-          : {}),
-      };
-      await persist({ ...job, ...patch });
-      Object.assign(job, patch);
-      if (active?.job.id === id) active.child.stdin.end();
-      notify();
-      return view(job);
+      const result = await cancelJob(id);
+      await settleLease();
+      kick();
+      return result;
     });
+  async function setControl(next) {
+    await saveJSON(controlFile, next);
+    control = next;
+    notify();
+  }
+  async function settleLease() {
+    clearTimeout(leaseTimer);
+    const lease = control.lease;
+    if (!lease) return;
+    const job = get(lease.job);
+    if (!TERMINAL.has(job.state) && (lease.closing || Date.now() >= lease.until)) {
+      if (!lease.closing)
+        await setControl({ ...control, revision: control.revision + 1, lease: { ...lease, closing: true } });
+      if (!job.cancelRequested) await cancelJob(job.id);
+    }
+    if (TERMINAL.has(job.state)) {
+      await setControl({
+        ...control,
+        revision: control.revision + 1,
+        lease: null,
+        lastLease: { ...lease, releasedAt: Date.now(), state: job.state },
+      });
+    } else if (!control.lease.closing) {
+      leaseTimer = setTimeout(
+        () => {
+          serial(settleLease)
+            .then(kick)
+            .catch(() => {
+              process.stderr.write('Не удалось завершить окно приёмки, выдача заблокирована\n');
+              active?.child.stdin.end();
+            });
+        },
+        Math.max(1, lease.until - Date.now()),
+      );
+    }
+  }
   const wait = async (job, query, reply) => {
     const since = Number(query.get('since') ?? 0),
       seconds = Number(query.get('timeout') ?? 600);
@@ -523,6 +571,7 @@ export async function serveQueue({ root, worker, socket = path.join(root, 'worke
       if (url.pathname === '/health' && request.method === 'GET')
         return response(reply, {
           protocolVersion: 1,
+          dispatchVersion: 1,
           root,
           storeRoot: store.root,
           socket,
@@ -533,8 +582,43 @@ export async function serveQueue({ root, worker, socket = path.join(root, 'worke
           current: active?.job.id ?? null,
         });
       if (!ready) throw new Error('Worker ещё инициализируется');
-      if (url.pathname === '/jobs' && request.method === 'GET')
-        return response(reply, { jobs: [...jobs.values()].slice(-100), current: active?.job.id ?? null, identity });
+      if (url.pathname === '/retention' && request.method === 'POST') {
+        const { days, before, confirm } = await bodyJSON(request);
+        const plan = () => planRetention({ reports, jobs, days, before, confirm });
+        if (!confirm) return response(reply, await plan());
+        return response(
+          reply,
+          await serial(() => {
+            if (control.lease || active || nextJob(jobs, control)) throw new Error('Слот занят');
+            return plan();
+          }),
+        );
+      }
+      if (url.pathname === '/lookup' && request.method === 'POST') {
+        const { key } = await bodyJSON(request);
+        return response(reply, { job: keys.get(key) ?? null });
+      }
+      if (url.pathname === '/control' && request.method === 'GET') return response(reply, control);
+      if (url.pathname === '/control' && request.method === 'POST') {
+        const command = await bodyJSON(request);
+        const result = await serial(async () => {
+          await setControl(changeControl(control, jobs, command));
+          await settleLease();
+          kick();
+          return control;
+        });
+        return response(reply, result);
+      }
+      if (url.pathname === '/jobs' && request.method === 'GET') {
+        const before = Number(url.searchParams.get('before') ?? Number.MAX_SAFE_INTEGER);
+        const list = [...jobs.values()].filter((job) => (job.number ?? 0) < before);
+        return response(reply, {
+          jobs: list.slice(-100),
+          current: active?.job.id ?? null,
+          identity,
+          nextBefore: list.length > 100 ? list.at(-100).number : null,
+        });
+      }
       if (url.pathname === '/jobs' && request.method === 'POST')
         return response(reply, await submit(await bodyJSON(request)));
       // --- отчёты: единый каталог worker (SQLite + файлы), читается тем же control API
@@ -559,6 +643,9 @@ export async function serveQueue({ root, worker, socket = path.join(root, 'worke
               : 'application/octet-stream';
         return raw(reply, bytes, { type, name: file.path.split('/').pop() });
       }
+      const artifact = /^\/jobs\/(stand-[a-f0-9-]+)\/artifacts(?:\/|$)/.exec(url.pathname);
+      if (artifact)
+        return await handleArtifacts({ job: get(artifact[1]), method: request.method, url, reply, store, root });
       const match = /^\/jobs\/(stand-[a-f0-9-]+)(?:\/(wait|cancel|retry|log))?$/.exec(url.pathname);
       if (!match) throw new Error('Неизвестный запрос worker');
       const job = get(match[1]),
@@ -640,6 +727,7 @@ export async function serveQueue({ root, worker, socket = path.join(root, 'worke
     }
     await saveJSON(path.join(root, 'worker.json'), worker);
     await saveJSON(path.join(root, 'owner.json'), processIdentity());
+    await settleLease();
     ready = true;
     await fs.rm(startup, { recursive: true });
     startupHeld = false;
@@ -667,6 +755,7 @@ export async function serveQueue({ root, worker, socket = path.join(root, 'worke
     await serialWork;
   } finally {
     stopping = true;
+    clearTimeout(leaseTimer);
     active?.child.stdin.end();
     notify();
     if (listening) {

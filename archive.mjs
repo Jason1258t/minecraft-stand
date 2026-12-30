@@ -25,7 +25,11 @@ export async function releaseFiles(root) {
       if (stat.isDirectory()) await walk(full, rel);
       else if (
         stat.isFile() &&
-        (name.endsWith('.mjs') || name.endsWith('.md') || name === 'package.json' || name.endsWith('.java'))
+        (['console/index.html', 'console/app.js', 'console/style.css'].includes(rel) ||
+          name.endsWith('.mjs') ||
+          name.endsWith('.md') ||
+          name === 'package.json' ||
+          name.endsWith('.java'))
       )
         files.push(rel);
     }
@@ -34,7 +38,9 @@ export async function releaseFiles(root) {
   return files;
 }
 
-function header(name, size, mode, type = '0') {
+export function tarHeader(name, size, mode, type = '0') {
+  if (Buffer.byteLength(name) > 100 || size > 0o77777777777)
+    throw new Error('Слишком длинное имя или размер файла в tar');
   const block = Buffer.alloc(512, 0);
   block.write(name.slice(0, 100), 0, 'utf8');
   block.write(mode.toString(8).padStart(7, '0'), 100, 'utf8');
@@ -105,10 +111,10 @@ export async function releaseArchive(root, { prefix = null } = {}) {
   const base = prefix ?? `minecraft-stand-${pkg.version}`;
   const parts = [];
   // Каталоги помечаются признаком каталога ('5'): иначе часть распаковщиков считает их файлами.
-  for (const directory of [...directories].sort()) parts.push(header(`${base}/${directory}/`, 0, DIR_MODE, '5'));
+  for (const directory of [...directories].sort()) parts.push(tarHeader(`${base}/${directory}/`, 0, DIR_MODE, '5'));
   for (const file of files) {
     const bytes = await fs.readFile(path.join(root, file));
-    parts.push(header(`${base}/${file}`, bytes.length, MODE), bytes, padding(bytes.length));
+    parts.push(tarHeader(`${base}/${file}`, bytes.length, MODE), bytes, padding(bytes.length));
   }
   parts.push(Buffer.alloc(1024, 0));
   const tar = Buffer.concat(parts);

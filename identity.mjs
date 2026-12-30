@@ -13,7 +13,13 @@ export async function installedIdentity(root = path.dirname(fileURLToPath(import
       const full = path.join(directory, name);
       const st = await fs.lstat(full);
       if (st.isDirectory()) await walk(full, `${rel}/`);
-      else if (st.isFile() && (name.endsWith('.mjs') || name.endsWith('.java') || rel === 'package.json'))
+      else if (
+        st.isFile() &&
+        (['console/index.html', 'console/app.js', 'console/style.css'].includes(rel) ||
+          name.endsWith('.mjs') ||
+          name.endsWith('.java') ||
+          rel === 'package.json')
+      )
         files.push({
           path: rel,
           sha256: createHash('sha256')
