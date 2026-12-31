@@ -11,6 +11,7 @@ import { installedIdentity } from './identity.mjs';
 import { runJob } from './runner.mjs';
 import { serveQueue, recoverSocket } from './queue.mjs';
 import { workerRequest } from './queue-client.mjs';
+import { unknownHistory } from './history.mjs';
 import { requestTarget, submitTarget, waitTarget, pullTarget } from './transport.mjs';
 import { serveBridge } from './bridge.mjs';
 import { bridgeCheck } from './bridge-client.mjs';
@@ -19,7 +20,7 @@ import { openReports } from './reports.mjs';
 import { installStand } from './provision.mjs';
 import { extractReleaseArchive } from './untar.mjs';
 const help =
-  'Команды: pool status|pause|resume --target <target.json> [--node <id> --revision <n>] | identity | archive --out <dir> | unpack <архив.tar.gz> --out <dir> | validate <job.json> | capture <каталог> --store <dir> | freeze <spec.json> --store <dir> | transfer <sha256> --from <dir> --into <dir> | run <sha256> --store <dir> --work <dir> --out <dir> --worker <file> | serve --root <dir> --worker <file> [--socket <path>] | request --socket <path> < request.json | recover --root <dir> [--socket <path>] | submit <sha256> --store <dir> --target <target.json> --key <key> | wait <id> --target <target.json> [--timeout <sec>] [--out <dir>] | reports --root <dir> | report <id> --root <dir> [--out <dir>] | install <манифест.json> [--check] | bridge serve --root <dir> --socket <path> --worker-socket <path> --peers <file> [--mode <octal>] | bridge token | bridge check --target <target.json>';
+  'Команды: history --target <target.json> < query.json | pool status|pause|resume --target <target.json> [--node <id> --revision <n>] | identity | archive --out <dir> | unpack <архив.tar.gz> --out <dir> | validate <job.json> | capture <каталог> --store <dir> | freeze <spec.json> --store <dir> | transfer <sha256> --from <dir> --into <dir> | run <sha256> --store <dir> --work <dir> --out <dir> --worker <file> | serve --root <dir> --worker <file> [--socket <path>] | request --socket <path> < request.json | recover --root <dir> [--socket <path>] | submit <sha256> --store <dir> --target <target.json> --key <key> | wait <id> --target <target.json> [--timeout <sec>] [--out <dir>] | reports --root <dir> | report <id> --root <dir> [--out <dir>] | install <манифест.json> [--check] | bridge serve --root <dir> --socket <path> --worker-socket <path> --peers <file> [--mode <octal>] | bridge token | bridge check --target <target.json>';
 /** Подкоманды моста: собственные обязательные и дополнительные ключи. */
 const BRIDGE = {
   serve: { required: ['--root', '--socket', '--worker-socket', '--peers'], allowed: ['--mode'] },
@@ -32,6 +33,7 @@ for (const event of ['SIGINT', 'SIGTERM'])
 try {
   const [command, ...args] = process.argv.slice(2);
   let required = {
+    history: ['--target'],
     pool: ['--target'],
     identity: [],
     archive: ['--out'],
@@ -52,7 +54,7 @@ try {
     bridge: [],
   }[command];
   if (!required) throw new Error(help);
-  const noSubject = ['identity', 'archive', 'serve', 'request', 'recover', 'reports'].includes(command);
+  const noSubject = ['identity', 'history', 'archive', 'serve', 'request', 'recover', 'reports'].includes(command);
   const subject = noSubject ? null : args.shift();
   if (!noSubject && !subject) throw new Error(help);
   if (command === 'bridge') {
@@ -179,13 +181,24 @@ try {
     });
     if (result.reason === 'final' && flags['--out'])
       result.local = await pullTarget(target, result.job, flags['--out'], { signal: abort.signal });
-  } else if (command === 'request') {
+  } else if (command === 'request' || command === 'history') {
     let input = '';
     for await (const chunk of process.stdin) {
       input += chunk;
       if (input.length > 1024 * 1024) throw new Error('Запрос слишком большой');
     }
-    result = await workerRequest(flags['--socket'], { ...JSON.parse(input), signal: abort.signal });
+    if (command === 'history') {
+      try {
+        result = await requestTarget(
+          await load(flags['--target']),
+          { method: 'POST', path: '/history', body: JSON.parse(input) },
+          { signal: abort.signal },
+        );
+        if (result?.historyVersion !== 1) result = unknownHistory();
+      } catch {
+        result = unknownHistory('Запрос отклонён или источник недоступен');
+      }
+    } else result = await workerRequest(flags['--socket'], { ...JSON.parse(input), signal: abort.signal });
   } else if (command === 'reports') {
     const catalog = await openReports(flags['--root']);
     result = { сообщение: 'Отчёты стенда', каталог: catalog.root, отчёты: catalog.list({ limit: 500 }) };

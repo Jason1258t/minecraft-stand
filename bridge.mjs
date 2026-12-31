@@ -493,6 +493,10 @@ export async function serveBridge({
         if (request.method === 'PUT') return respond(reply, await uploadBlob(peer, blob[1], request));
         fail(405, 'Неизвестная команда моста');
       }
+      if (url.pathname === '/bridge/history' && request.method === 'POST') {
+        const q = await readJSON(request);
+        return respond(reply, await workerCall({ method: 'POST', path: '/history/peer', body: { peer, q } }));
+      }
       if (url.pathname === '/bridge/jobs' && request.method === 'GET') return respond(reply, await jobs(peer));
       if (url.pathname === '/bridge/jobs' && request.method === 'POST') {
         const body = await readJSON(request);

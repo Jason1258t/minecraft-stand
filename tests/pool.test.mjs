@@ -307,6 +307,10 @@ test(
       }),
     );
     const { job } = await requestTarget(sender, { path: '/jobs', method: 'POST', body: { key: 'test', ref } });
+    const history = await requestTarget(sender, { path: '/history', method: 'POST', body: { key: 'test' } });
+    assert.equal(history.jobs[0].id, job.id);
+    assert.equal(history.scopes[0].peer, true);
+    await assert.rejects(requestTarget(sender, { path: '/history', method: 'POST', body: { peer: 'other' } }));
     const { job: result } = await waitTarget(sender, job.id, { timeout: 12 });
     assert.equal(result.verdict, 'passed', JSON.stringify(result));
     assert.equal(result.binding.slotId, slotId);
